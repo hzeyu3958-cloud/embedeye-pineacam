@@ -58,6 +58,7 @@ class EmbedEyeApp:
     JOIN_TIMEOUT = 3.0            # 等待工作线程退出的上限（测试里调小）
     RESET_WAIT_S = 4.0            # 复位后等新 [boot] 的上限
     RECHECK_DELAY_S = 5.0         # 见到 [boot] 后再等多久才复查（F06 要 3 秒才进 HardFault）
+    PHOTO_WAIT_S = 3.0            # 等相机出第一帧的上限（真实相机 open 后要几百毫秒）
 
     def __init__(self):
         self.cfg = load()
@@ -181,6 +182,7 @@ class EmbedEyeApp:
             try:
                 self.cam = camera.Camera(w, h)
                 self.cam_opened_at = time.monotonic()
+                self.last_img = None                   # 上一轮关摄像头后缓冲已回收，别拿旧帧
                 return True
             except Exception as exc:
                 log.warning("打开摄像头失败(%d): %s", attempt, exc)
@@ -213,6 +215,22 @@ class EmbedEyeApp:
         self.last_img, self.fresh = frame, True
         self.frames += 1
         return True
+
+    def wait_ready_frame(self, settle=None):
+        """等相机出图、并且曝光稳定，成功返回 True。
+
+        真实相机 open() 之后要过一会儿才有帧，只读一次多半是 None（复位后复查就卡在这里）；
+        刚出图的一两秒曝光还没收敛（发白），也不能拿来做判断，所以要等满 ae_settle_s。
+        """
+        settle = float(self.cfg.get("ae_settle_s", 1.2)) if settle is None else float(settle)
+        deadline = time.monotonic() + self.PHOTO_WAIT_S
+        while True:
+            self.read_frame()
+            if self.last_img is not None and time.monotonic() - self.cam_opened_at >= settle:
+                return True
+            if self.cam is None or time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
     def _shrink(self, img, x, y, w, h):
         iw, ih = img.width(), img.height()
@@ -364,12 +382,34 @@ class EmbedEyeApp:
                                   serial_info=self._serial_info(),
                                   on_stage=lambda stage: self._set_status(job, stage),
                                   history=self.session.context(),
-                                  model=self.cfg["ee_model"])
+                                  model=self.cfg["ee_model"],
+                                  before_text=getattr(result.checkup, "text", ""))
         again.reset = True
         again.previous = result                        # 第一次的异常留在页面上，不被覆盖
         again.sent_jpeg = photo                        # 记录里存复查真正发出去的那张
         again.sent_serial = self.serial_snapshot()
+        self._mark_temporary(again, result)            # 复位后看着正常，也不能把刚出的事说没了
         return again
+
+    def _mark_temporary(self, again, before):
+        """复位后正常，结论也要写“暂时正常，复位前出现过 X”。
+
+        模型偶尔不照提示词写，这里补一刀：复位只是把现场清掉，不等于故障不存在
+        （F08 按键才触发，复位后当然看不到）。
+        """
+        checkup_before = getattr(before, "checkup", None)
+        if checkup_before is None:
+            return
+        faults = [detail for _name, state, detail in getattr(checkup_before, "items", [])
+                  if state == "异常"]
+        if not faults:
+            return
+        note = "暂时正常，复位前出现过异常（%s）。" % "；".join(faults[:2])
+        answer = again.answer
+        if answer is not None and "复位前" not in answer.conclusion and "暂时" not in answer.conclusion:
+            answer.conclusion = note + answer.conclusion
+        if answer is not None and "复位前" not in answer.oral and "暂时" not in answer.oral:
+            answer.oral = "注意，" + note + (answer.oral or "")
 
     def _recheck_delay(self):
         """见到 [boot] 之后等多久才复查。"""
@@ -402,7 +442,9 @@ class EmbedEyeApp:
             if not self.open_camera():
                 return None
             try:
-                self.read_frame()
+                if not self.wait_ready_frame():
+                    log.warning("复查拍照：相机没出图，这次不判灯和屏幕")
+                    return None
                 img = self.last_img
                 if img is None:
                     return None
@@ -557,6 +599,17 @@ class EmbedEyeApp:
             log.warning("主动播报失败: %s", exc)
         finally:
             self.announcing = False
+
+    def stop_announce(self):
+        """停掉主动提示的播报：开始录音前必须先停，不然麦克风会把它自己的声音录进去。"""
+        with self.sink_lock:
+            sink = self.sink
+            if sink is not None:
+                sink.stop()
+        thread = self.announce_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.3)
+        self.announcing = False
 
     def _make_notes(self, job):
         try:
@@ -745,6 +798,7 @@ class EmbedEyeApp:
     def begin_question(self, preset=None, pcm=None):
         jpeg = None
         self.photo, self.photo_small = None, None
+        self.stop_announce()                       # 别再念主动提示，万一录音会把自己的声音录进去
         if self.using_test_image():
             with open(self.auto_image, "rb") as f:
                 jpeg = f.read()
@@ -753,8 +807,7 @@ class EmbedEyeApp:
                 self._aborted("正在打开摄像头，请稍等一下再点")
                 self.open_camera()
                 return
-            self.read_frame()
-            if self.last_img is None:
+            if not self.wait_ready_frame():        # 刚打开时还没出图，要循环等
                 self._aborted("还没拿到画面，稍等一下再试")
                 return
             jpeg = self.last_img.to_jpeg(int(self.cfg["jpeg_quality"])).to_bytes()
@@ -781,6 +834,7 @@ class EmbedEyeApp:
             if not self.asr.ready:
                 self.flash(self.asr.error or "语音引擎还在加载，先用下面的快捷提问", AMBER)
                 return
+            self.stop_announce()                        # 自己的声音会被录进去，先停
             beep(duration=0.07, freq=1320, volume=40)   # 先响再录，避免提示音被当成说话声
             time.sleep(0.25)
             self.listener = Listener(mic_volume=int(self.cfg["ee_mic_volume"]))

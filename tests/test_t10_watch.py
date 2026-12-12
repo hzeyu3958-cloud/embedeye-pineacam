@@ -144,11 +144,12 @@ def test_board_that_was_just_reset_is_quiet(app):
 
 # ---------------------------------------------------------------- 主动开口
 class FakeSink:
-    """替身 aplay：只记写了多少字节。"""
+    """替身 aplay：只记写了多少字节、有没有被停。"""
 
     def __init__(self, volume=80):
         self.volume = volume
         self.written = 0
+        self.stopped = False
 
     def write(self, pcm, rate):
         self.written += len(pcm)
@@ -160,7 +161,7 @@ class FakeSink:
         pass
 
     def stop(self):
-        pass
+        self.stopped = True
 
 
 class SpeakingClient:
@@ -206,3 +207,41 @@ def test_announce_does_not_talk_over_the_user(app):
     app.busy = False
     app.announcing = True
     assert app.announce("串口里出现 HardFault") is False, "同一时间只念一句"
+
+
+def test_stop_announce_stops_the_speaker(app):
+    sink = FakeSink()
+    app.sink = sink
+    app.announcing = True
+
+    app.stop_announce()
+
+    assert sink.stopped is True
+    assert app.announcing is False
+
+
+def test_pressing_ask_stops_the_announcement_before_recording(app, monkeypatch):
+    """提示还在念的时候按“提问”，要先停播放，不然麦克风会把自己的声音录进去。"""
+    import embedeye.ee as ee
+    order = []
+
+    class FakeListener:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            order.append("listen")
+
+        def stop(self):
+            pass
+
+    app.asr.ready = True
+    app.state = "preview"
+    monkeypatch.setattr(ee, "Listener", FakeListener)
+    monkeypatch.setattr(app, "stop_announce", lambda: order.append("stop"))
+    monkeypatch.setattr(app, "busy", False, raising=False)
+
+    app.on_main()
+
+    assert order[0] == "stop", "先停播放，再开始录音"
+    assert "listen" in order

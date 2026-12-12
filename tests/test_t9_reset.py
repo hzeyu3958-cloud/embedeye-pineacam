@@ -179,11 +179,13 @@ class SequencedClient:
         self.replies = list(replies)
         self.calls = 0
         self.images = []
+        self.prompts = []
 
     def complete(self, model, messages, max_tokens=600, images=None):
         index = min(self.calls, len(self.replies) - 1)
         self.calls += 1
         self.images.append(images[0] if images else None)
+        self.prompts.append(messages[-1]["content"])
         return self.replies[index]
 
     def tts_wav_stream(self, *args, **kwargs):
@@ -404,3 +406,118 @@ def test_both_reports_are_kept(board_app):
     assert meta["checkup_reset"] is True
     assert any(row["state"] == "异常" for row in meta["checkup_before"])
     assert any(row["state"] == "异常" for row in meta["checkup_after"]) is False
+
+
+# ---------------------------------------------------------------- 复查拍照
+class FakeImage:
+    def copy(self):
+        return FakeImage()
+
+    def to_jpeg(self, quality=90):
+        return SimpleNamespace(to_bytes=lambda: b"slow-photo")
+
+
+class SlowCamera:
+    """真实相机：open() 之后过一会儿才出第一帧。"""
+
+    def __init__(self, delay=0.1):
+        self.opened = time.monotonic()
+        self.delay = delay
+        self.reads = 0
+        self.closed = False
+
+    def read(self, block=False):
+        self.reads += 1
+        if time.monotonic() - self.opened < self.delay:
+            return None
+        return FakeImage()
+
+    def close(self):
+        self.closed = True
+
+
+def _use_camera(board_app, monkeypatch, cam, settle):
+    import embedeye.ee as ee
+    board_app.auto_image = ""                     # 走摄像头，不用测试图
+    board_app.cfg["ae_settle_s"] = settle
+    monkeypatch.setattr(ee.camera, "Camera", lambda w, h: cam)
+
+
+def test_repicture_waits_for_the_first_frame(board_app, monkeypatch):
+    """刚打开摄像头就非阻塞读一帧，真实相机这时还没出图，会拿到空。"""
+    cam = SlowCamera(delay=0.1)
+    _use_camera(board_app, monkeypatch, cam, settle=0.05)
+
+    jpeg = board_app.repicture()
+
+    assert jpeg == b"slow-photo"
+    assert cam.reads > 1, "读一次不够，要循环等到有帧"
+    assert cam.closed
+
+
+def test_repicture_waits_for_the_exposure_to_settle(board_app, monkeypatch):
+    """前 1.2 秒曝光没收敛（发白），等满 ae_settle_s 再拍。"""
+    cam = SlowCamera(delay=0.0)
+    _use_camera(board_app, monkeypatch, cam, settle=0.3)
+
+    started = time.monotonic()
+    assert board_app.repicture() == b"slow-photo"
+    spent = time.monotonic() - started
+
+    assert spent >= 0.3, "等曝光稳定"
+    assert cam.reads > 1
+
+
+def test_repicture_gives_up_when_the_camera_never_delivers(board_app, monkeypatch):
+    cam = SlowCamera(delay=99)
+    _use_camera(board_app, monkeypatch, cam, settle=0)
+    board_app.PHOTO_WAIT_S = 0.3
+
+    assert board_app.repicture() is None
+
+
+# ---------------------------------------------------------------- 结论不能“洗白”
+def test_the_model_is_told_what_was_wrong_before_the_reset(board_app):
+    serial = FakeSerial(HARDFAULT)
+    board_app.serial = serial
+    board_app.reset = FakeReset(serial)
+    board_app.client = SequencedClient([BAD_REPLY, GOOD_REPLY])
+
+    _ask_checkup(board_app)
+
+    prompt = board_app.client.prompts[1]
+    assert "【复位前】" in prompt
+    assert "HardFault" in prompt
+    assert "暂时正常" in prompt
+
+
+def test_after_reset_it_says_temporarily_normal(board_app):
+    """F08 按键才触发：复位后自然看不到，不能因此说“没问题”。"""
+    serial = FakeSerial(HARDFAULT)
+    board_app.serial = serial
+    board_app.reset = FakeReset(serial)
+    board_app.client = SequencedClient([BAD_REPLY, GOOD_REPLY])
+
+    _ask_checkup(board_app)
+
+    answer = board_app.last_result.answer
+    assert answer.conclusion.startswith("暂时正常")
+    assert "HardFault" in answer.conclusion
+    assert "复位前" in answer.oral, "语音也不能说“没问题”"
+    assert "暂时正常" in answer.oral
+
+
+def test_a_model_that_already_says_it_is_not_duplicated(board_app):
+    reply = (GOOD_REPLY
+             .replace("【结论】这块板基本正常。", "【结论】暂时正常，复位前启动日志里出现过 HardFault。")
+             .replace("【口播】板子基本正常。", "【口播】现在暂时正常，复位前出过 HardFault。"))
+    serial = FakeSerial(HARDFAULT)
+    board_app.serial = serial
+    board_app.reset = FakeReset(serial)
+    board_app.client = SequencedClient([BAD_REPLY, reply])
+
+    _ask_checkup(board_app)
+
+    answer = board_app.last_result.answer
+    assert answer.conclusion.count("复位前") == 1
+    assert answer.oral.count("暂时") == 1

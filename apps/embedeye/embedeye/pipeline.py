@@ -190,11 +190,12 @@ def has_problem(report):
 
 
 def diagnose(client, kb, question, jpeg=None, serial_text="", use_kb=True, history=(),
-             model=None, max_tokens=600, serial_info=None, on_stage=None):
+             model=None, max_tokens=600, serial_info=None, on_stage=None, before_text=""):
     """一次完整的诊断：问题 + 照片 +（可选）知识库/串口 → Result。
 
     client 需要提供 complete(model, messages, max_tokens=..., images=[jpeg])。
     问题命中“整板体检”时改走体检提示词：本地先测四项，再由模型逐项给结论。
+    before_text 是自动复位前那一轮的体检证据，让模型说“暂时正常，复位前出现过…”。
     """
     model = model or ans.MODEL
     started = time.monotonic()
@@ -208,7 +209,8 @@ def diagnose(client, kb, question, jpeg=None, serial_text="", use_kb=True, histo
     report = None
     if intent == "checkup":
         report = checkup(serial, serial_info, on_stage=on_stage)
-        messages = ans.checkup_messages(question, report.text, has_image=use_image)
+        messages = ans.checkup_messages(question, report.text, has_image=use_image,
+                                        before_text=before_text)
     else:
         messages = ans.build_messages(question, label, router.FOCUS.get(intent, ""), snippets,
                                      list(history), has_image=use_image, serial_text=serial)

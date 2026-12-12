@@ -56,12 +56,22 @@ CHECKUP_SYSTEM = (
 )
 
 
-def checkup_messages(question, evidence, has_image=True):
-    """体检的消息：本地测到的四项证据 + 照片，要求模型逐项给结论。"""
+def checkup_messages(question, evidence, has_image=True, before_text=""):
+    """体检的消息：本地测到的四项证据 + 照片，要求模型逐项给结论。
+
+    before_text 是自动复位**之前**那一轮测到的异常。复位后自然看不到按键才触发的故障，
+    只给复位后的数据，模型就会说“没问题”，把刚才的故障掩盖掉。
+    """
     parts = [f"【体检请求】{question}",
              "【画面】" + ("见附图，是这块板当前的样子。" if has_image
                           else "这次没有画面，看不到灯和屏幕，只能依据体检数据。"),
              "【体检数据】相机端已测到（可直接引用，数字不要改）：\n" + evidence]
+    if before_text:
+        parts.append(
+            "【复位前】相机刚自动复位过这块板。复位之前这一轮测到：\n" + before_text +
+            "\n上面的【体检数据】是复位之后测的。结论必须写成“暂时正常，复位前出现过 XX 异常”，"
+            "不能因为复位后正常就说没问题；如果是按键、插拔、发命令这类动作才触发的故障，"
+            "复位后自然看不到，要点明需要重做那个动作才能确认。")
     return [{"role": "system", "content": CHECKUP_SYSTEM},
             {"role": "user", "content": "\n\n".join(parts)}]
 
