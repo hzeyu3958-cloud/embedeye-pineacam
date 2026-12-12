@@ -1,0 +1,13 @@
+id: pineacam_eye
+name: PineaCam Eye
+name[zh]: 松果之眼
+version: 0.1.0
+icon: icon.png
+author: you
+desc: Look, understand with MiniCPM-V, and speak with VoxCPM on PineaCAM
+desc[zh]: 松果CAM：拍一张，MiniCPM-V 说出看到什么，VoxCPM 念出来
+files:
+  - app.yaml
+  - main.py
+  - icon.png
+  - pcamp

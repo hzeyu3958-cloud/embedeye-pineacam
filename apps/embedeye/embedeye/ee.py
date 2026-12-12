@@ -1,0 +1,588 @@
+"""EmbedEye 主流程：预览 → 语音/快捷提问 → 拍照 → 强版视觉模型 + 知识库 → 屏幕分页显示 + 口播 → 再问 / 笔记。
+
+线程模型
+  - 主线程：读摄像头、刷屏、响应触摸，任何时刻都不能被网络或播放阻塞；
+  - 录音线程（Listener）：VAD 自动断句，只暴露音量条和结果；
+  - 工作线程：语音识别 → 规则路由 → 知识库检索 → 模型回答 → 语音播报。
+拍照后立即关闭摄像头，等回答和播报结束、用户点“再问”时再打开（松果CAM 的板端约定）。
+"""
+import logging
+import os
+import threading
+import time
+
+from maix import app, camera
+
+from pcamp.asr import Listener, SpeechRecognizer
+from pcamp.audio_out import AplaySink, WavStreamParser, beep
+from pcamp.busy import busy_guard, clear_busy, resume_updater
+from pcamp.config import load
+from pcamp.map_api import MapClient, MapError
+from pcamp.ui import ACCENT, AMBER, BG, FG, MUTED, RED, Button, Ui, rgb
+
+from . import answer as ans
+from . import memory, router
+from .kb import KnowledgeBase
+
+log = logging.getLogger("embedeye")
+
+HEADER_H = 38
+CHIP_H = 58
+NOTICE_H = 66
+AUTO_RETURN_S = 4.0            # 自动提问模式下，回答显示多久后回到预览
+CHIPS = [
+    ("接线检查", "帮我看看这个接线有没有问题"),
+    ("报错分析", "这个报错是什么意思，怎么解决"),
+    ("代码解释", "解释一下这段代码"),
+    ("下一步",   "下一步该做什么"),
+]
+
+
+class EmbedEyeApp:
+    def __init__(self):
+        self.cfg = load()
+        self.ui = Ui()
+        self.client = MapClient(self.cfg)
+        self.w, self.h = self.ui.w, self.ui.h
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.kb = KnowledgeBase(os.path.join(os.path.dirname(here), "kb"))
+        self.data_dir = "/maixapp/apps/embedeye/data"
+        self.session = memory.Session()
+        self.asr = SpeechRecognizer(auto_disable_ai_isp=bool(self.cfg.get("ee_auto_ai_isp", True)))
+        self.asr.start()
+
+        self.cam = None
+        self.cam_opened_at = 0.0
+        self.last_img = None          # 最新一帧（预览用）
+        self.fresh = False            # self.last_img 是否是还没缩放过的新帧
+        self.frames = 0               # 收到的帧数（心跳用）
+        self.small = None             # 缩放后的预览图 + 左上角坐标
+        self.photo = None             # 本次提问拍下的照片（回答页缩略图）
+        self.photo_small = None
+
+        self.state = "preview"        # preview | listen | think | answer | notes
+        self.listener = None
+        self.worker = None
+        self.busy = False
+        self.cancel = threading.Event()
+        self.sink = None
+        self.sink_lock = threading.Lock()
+        self.done_at = 0.0
+
+        self.question = ""
+        self.intent_label = ""
+        self.answer = None
+        self.error = ""
+        self.status = ""
+        self.notice = ""
+        self.notice_color = FG
+        self.notice_until = 0.0
+        self.page = 0
+        self.note_path = ""
+        self.note_blocks = []
+
+        # 调试/演示：回到预览后自动依次提问（PINEACAM_EE_AUTO="问题1|问题2"），可用固定图片代替拍照
+        auto = os.environ.get("PINEACAM_EE_AUTO", "")
+        self.auto_questions = [q for q in auto.split("|") if q.strip()]
+        self.auto_delay = float(os.environ.get("PINEACAM_EE_DELAY", "4") or 4)
+        self.auto_image = os.environ.get("PINEACAM_EE_IMAGE", "").strip()
+        self.auto_index = 0
+        self.auto_notes = bool(os.environ.get("PINEACAM_EE_NOTES"))      # 自动提问跑完一轮后自动生成笔记（测试用）
+        self.notes_done = False
+        self.preview_since = time.monotonic()
+
+        self._layout()
+
+        log.info("启动：屏幕 %dx%d，Key %s，代理 %s，知识库 %d 条", self.w, self.h,
+                 "已配置" if self.client.key else "未配置", self.cfg.get("proxy") or "无", len(self.kb.sections))
+        log.info("自动提问 %s，测试图 %r 可用=%s", self.auto_questions or "关闭", self.auto_image, self.using_test_image())
+
+    # ------------------------------------------------------------ 布局
+    def _layout(self):
+        w, h, gap, bw = self.w, self.h, 12, 112
+        bar_y = h - self.ui.BAR_H
+        self.btn_exit = Button("exit", w - bw - gap, bar_y + 12, bw, 60, "退出")
+        self.btn_notes = Button("notes", self.btn_exit.x - bw - gap, bar_y + 12, bw, 60, "笔记")
+        self.btn_main = Button("main", gap, bar_y + 12, self.btn_notes.x - 2 * gap, 60, "提问")
+        self.chip_row_y = bar_y - CHIP_H
+        cw = (w - gap * (len(CHIPS) + 1)) // len(CHIPS)
+        self.chips = [Button("chip:%d" % i, gap + i * (cw + gap), self.chip_row_y + 9, cw, 40, label)
+                      for i, (label, _) in enumerate(CHIPS)]
+        # 取景区：页眉之下、提示区之上
+        self.area = (0, HEADER_H, w, self.chip_row_y - NOTICE_H - HEADER_H)
+        self.page_btn = Button("page", 0, HEADER_H, w, bar_y - HEADER_H, "")
+
+    def using_test_image(self):
+        """调试模式：用固定图片代替拍照。"""
+        return bool(self.auto_image) and os.path.isfile(self.auto_image)
+
+    def thumb_h(self):
+        return int(min(170, self.h * 0.27))
+
+    # ------------------------------------------------------------ 摄像头
+    def open_camera(self):
+        if self.cam is not None:
+            return True
+        w, h = self.cfg["ee_capture"]
+        for attempt in range(4):
+            try:
+                self.cam = camera.Camera(w, h)
+                self.cam_opened_at = time.monotonic()
+                return True
+            except Exception as exc:
+                log.warning("打开摄像头失败(%d): %s", attempt, exc)
+                self.cam = None
+                time.sleep(0.6)
+        return False
+
+    def close_camera(self):
+        cam, self.cam = self.cam, None
+        if cam is not None:
+            try:
+                cam.close()
+            except Exception as exc:
+                log.warning("关闭摄像头异常: %s", exc)
+        time.sleep(0.3)                 # 让缓冲池完全释放，再重新初始化才安全
+        self.last_img, self.small = None, None
+
+    def read_frame(self):
+        """非阻塞读一帧；返回是否拿到了新帧。"""
+        if self.cam is None:
+            return False
+        try:
+            frame = self.cam.read(block=False)   # 阻塞版会把 GIL 带进整帧等待
+        except Exception as exc:
+            log.warning("读帧失败: %s", exc)
+            self.close_camera()
+            return False
+        if frame is None:
+            return False
+        self.last_img, self.fresh = frame, True
+        self.frames += 1
+        return True
+
+    def _shrink(self, img, x, y, w, h):
+        iw, ih = img.width(), img.height()
+        s = min(w / iw, h / ih)
+        small = img.resize(max(1, int(iw * s)), max(1, int(ih * s)))
+        return small, x + (w - small.width()) // 2, y + (h - small.height()) // 2
+
+    # ------------------------------------------------------------ 工作线程
+    def start_worker(self, target, *args):
+        self.cancel.clear()
+        self.busy, self.error, self.answer, self.status = True, "", None, ""
+        self.done_at = 0.0
+        self.worker = threading.Thread(target=target, args=args, name="ee-worker", daemon=True)
+        self.worker.start()
+
+    def stop_worker(self):
+        if not self.busy:
+            return
+        self.cancel.set()
+        with self.sink_lock:
+            if self.sink is not None:
+                self.sink.stop()
+        if self.worker is not None and self.worker is not threading.current_thread():
+            self.worker.join(timeout=3.0)
+        self.busy = False
+
+    def _fail(self, message):
+        self.error = message[:200]
+        self.status = "出错"
+        self.state, self.page = "answer", 0
+        log.error("%s", message)
+
+    def _ask(self, pcm, jpeg, preset):
+        try:
+            if not self.client.key:
+                raise MapError("还没配置 MAP API Key：写入 /root/pineacam/config.json 的 api_key")
+            if preset is None:
+                self.status = "识别中…"
+                self.question = self.asr.recognize(pcm) if pcm else ""
+                log.info("识别到问题: %s", self.question)
+                if not self.question:
+                    raise RuntimeError("没听清，请离麦克风近一点再说一次")
+            else:
+                self.question = preset
+            if self.cancel.is_set():
+                return
+            intent, info = router.classify(self.question)
+            self.intent_label = info["label"]
+            self.status = "分析中…"
+            use_image = info["image"] and jpeg is not None
+            snippets = [] if intent == "notes" else self.kb.search(self.question + " " + self.intent_label)
+            messages = ans.build_messages(self.question, self.intent_label, router.FOCUS[intent], snippets,
+                                          self.session.context(), has_image=use_image)
+            text = self.client.complete(self.cfg["ee_model"], messages, images=[jpeg] if use_image else None)
+            if self.cancel.is_set():
+                return
+            result = ans.parse(text)
+            if result.is_empty():
+                raise RuntimeError("模型没有返回有效内容，请再问一次")
+            self.answer = result
+            self.session.add(self.question, result)
+            self.state, self.page = "answer", 0
+            log.info("回答(%s): %s", self.intent_label, result.conclusion)
+            if self.cfg["speak"] and result.oral:
+                self.status = "播报中…"
+                self._speak(result.oral)
+            self.status = "完成"
+        except MapError as exc:
+            self._fail(str(exc))
+        except Exception as exc:
+            self._fail(f"{type(exc).__name__}: {str(exc)[:90]}")
+            log.exception("提问流程异常")
+        finally:
+            self.busy = False
+            self.done_at = time.monotonic()
+
+    def _speak(self, text):
+        for attempt in range(2):                     # TTS 偶发 400，重试一次
+            parser = WavStreamParser()
+            sink = AplaySink(volume=int(self.cfg["volume"]))
+            with self.sink_lock:
+                self.sink = sink
+            try:
+                for chunk in self.client.tts_wav_stream(text, self.cfg["tts_model"], self.cfg["tts_voice"]):
+                    if self.cancel.is_set():
+                        return
+                    pcm = parser.feed(chunk)
+                    if pcm:
+                        sink.write(pcm, parser.rate)
+                tail = parser.flush()
+                if tail and not self.cancel.is_set():
+                    sink.write(tail, parser.rate)
+                if not self.cancel.is_set() and sink.playing():
+                    sink.close()                     # 等 aplay 把尾巴放完
+                return
+            except MapError as exc:
+                if attempt or exc.status in (401, 404):
+                    log.warning("语音合成失败: %s", exc)
+                    return
+                time.sleep(0.8)
+            finally:
+                sink.stop()
+                with self.sink_lock:
+                    if self.sink is sink:
+                        self.sink = None
+
+    def _make_notes(self):
+        try:
+            text = self.client.complete(self.cfg["ee_model"], memory.notes_messages(self.session.transcript()), max_tokens=900)
+            if self.cancel.is_set():
+                return
+            self.note_blocks = memory.parse_notes(text)
+            self.note_path = memory.save_notes(memory.to_markdown(self.note_blocks, time.time()), self.data_dir)
+            self.state, self.page = "notes", 0
+            log.info("笔记已保存: %s", self.note_path)
+        except Exception as exc:
+            self.flash(f"笔记生成失败：{str(exc)[:60]}", RED)
+            self.state = "answer"
+            log.exception("笔记生成失败")
+        finally:
+            self.busy = False
+
+    # ------------------------------------------------------------ 绘制
+    def flash(self, message, color=FG, seconds=4):
+        self.notice, self.notice_color, self.notice_until = message, color, time.monotonic() + seconds
+
+    def header(self, right="", color=MUTED):
+        ui = self.ui
+        ui.text(12, 9, "EmbedEye 嵌入式实验助教", FG, 0.85)
+        if right:
+            ui.text(self.w - 12 - ui.text_width(right, 0.7), 12, right, color, 0.7)
+
+    def asr_caption(self):
+        if self.asr.ready:
+            return "语音就绪", MUTED
+        return ("语音不可用", RED) if self.asr.error else ("语音加载中…", AMBER)
+
+    def draw_preview(self, listening=False):
+        ui, (x, y, w, h) = self.ui, self.area
+        ui.clear()
+        self.header(*self.asr_caption())
+        ui.canvas.draw_rect(x, y, w, h, rgb((0, 0, 0)), thickness=-1)
+        if self.last_img is not None:
+            if self.fresh:
+                try:
+                    self.small = self._shrink(self.last_img, x, y, w, h)
+                except Exception:
+                    self.small = (self.last_img, x, y)
+                self.fresh = False
+            if self.small:
+                ui.canvas.draw_image(self.small[1], self.small[2], self.small[0])
+        else:
+            ui.centered(y + h // 2 - 12, "正在打开摄像头…", MUTED, 0.9)
+        if listening:
+            pad, bh = 14, 76
+            bw = w - pad * 2
+            ui.canvas.draw_rect(pad, y + pad, bw, bh, rgb((0, 0, 0)), thickness=-1)
+            ui.canvas.draw_rect(pad, y + pad, bw, bh, rgb(ACCENT), thickness=2)
+            ui.text(pad + 12, y + pad + 10, "正在听…说完后停顿一下", FG, 0.9)
+            level = self.listener.level if self.listener else 0.0
+            ui.canvas.draw_rect(pad + 12, y + pad + 48, bw - 24, 10, rgb(MUTED), thickness=-1)
+            ui.canvas.draw_rect(pad + 12, y + pad + 48, max(4, int(level * (bw - 24))), 10, rgb(ACCENT), thickness=-1)
+        else:
+            self.draw_notice()
+            for chip in self.chips:
+                ui.button(chip, color=(58, 70, 92))
+        self.draw_bar("结束" if listening else "提问", AMBER if listening else ACCENT, notes=not listening)
+        ui.show()                                   # 画布推到屏幕（漏掉这一行就是黑屏）
+
+    def draw_notice(self):
+        ui = self.ui
+        y = self.chip_row_y - NOTICE_H + 8
+        if self.notice and time.monotonic() < self.notice_until:
+            ui.paragraph(12, y, self.w - 24, self.notice, self.notice_color, 0.78)
+        elif not self.client.key:
+            ui.paragraph(12, y, self.w - 24, "未配置 MAP API Key：只能预览，提问后会提示。", RED, 0.78)
+        else:
+            ui.paragraph(12, y, self.w - 24, "点「提问」说出问题，说完停顿一下自动结束；或点下面的快捷提问。", MUTED, 0.78)
+
+    def draw_bar(self, main_label, color=ACCENT, notes=False):
+        ui = self.ui
+        ui.canvas.draw_rect(0, self.h - ui.BAR_H, self.w, ui.BAR_H, rgb(BG), thickness=-1)
+        ui.button(self.btn_main, main_label, color)
+        if notes:
+            label = f"笔记 {len(self.session.turns)}" if self.session.turns else "笔记"
+            ui.button(self.btn_notes, label, (58, 70, 92))
+        ui.button(self.btn_exit, color=(58, 70, 92))
+
+    def result_items(self):
+        """回答页/笔记页的内容：[(文字, 颜色, 字号倍数)]。"""
+        if self.state == "notes":
+            items = []
+            for name, body in self.note_blocks:
+                items.append((name, AMBER, 0.72))
+                items += [(line.strip(" •-\t"), FG, 0.82) for line in body.split("\n") if line.strip(" •-\t")]
+            return items
+        if self.busy and self.answer is None and not self.error:
+            items = []
+            if self.question:
+                items += [("你的问题", AMBER, 0.72), (self.question, FG, 0.85)]
+            items += [("处理中", AMBER, 0.72), (self.status or "请稍候…", FG, 0.85)]
+            return items
+        if self.error:
+            return [("出了点问题", RED, 0.8), (self.error, FG, 0.85),
+                    ("你的问题：" + self.question, MUTED, 0.75)] if self.question else [("出了点问题", RED, 0.8), (self.error, FG, 0.85)]
+        a = self.answer
+        return ([("问：" + self.question, MUTED, 0.72), ("结论", AMBER, 0.72), (a.conclusion, FG, 0.9),
+                 ("可能原因", AMBER, 0.72)] + [("· " + c, FG, 0.8) for c in a.causes] +
+                [("检查步骤", AMBER, 0.72)] + [(f"{i}. {s}", FG, 0.85) for i, s in enumerate(a.steps, 1)])
+
+    def draw_result(self, main_label, color=ACCENT, notes=False):
+        ui = self.ui
+        ui.clear()
+        right = f"已记录 {len(self.session.turns)} 个问答" if self.session.turns else ""
+        self.header(right)
+        th = self.thumb_h()
+        ui.canvas.draw_rect(0, HEADER_H, self.w, th, rgb((24, 30, 44)), thickness=-1)
+        if self.state == "notes":
+            ui.text(12, HEADER_H + 10, "学习笔记", AMBER, 0.9)
+            ui.text(12, HEADER_H + 42, "已保存：" + self.note_path.replace("/maixapp/apps/embedeye/data/", ""), MUTED, 0.62)
+        elif self.photo is not None:
+            if self.photo_small is None:
+                try:
+                    self.photo_small = self._shrink(self.photo, 0, HEADER_H, self.w, th)
+                except Exception:
+                    self.photo_small = (self.photo, 0, HEADER_H)
+            ui.canvas.draw_image(self.photo_small[1], self.photo_small[2], self.photo_small[0])
+        elif self.busy:
+            ui.centered(HEADER_H + th // 2 - 12, self.status or "请稍候…", AMBER, 0.95)
+
+        x, w = 14, self.w - 28
+        top = HEADER_H + th + 8
+        h = self.h - self.ui.BAR_H - 24 - top
+        pages, lines, used = [], [], 0
+        for text, color_, scale in self.result_items():
+            for line in ui.wrap(text, w, scale):
+                lh = int(22 * scale) + 7
+                if used + lh > h and lines:
+                    pages.append(lines)
+                    lines, used = [], 0
+                lines.append((line, color_, scale))
+                used += lh
+        pages.append(lines)
+        self.page = max(0, min(self.page, len(pages) - 1))
+        y = top
+        for line, color_, scale in pages[self.page]:
+            ui.text(x, y, line, color_, scale)
+            y += int(22 * scale) + 7
+        foot = f"第 {self.page + 1}/{len(pages)} 页 · 点文字翻页" if len(pages) > 1 else "点文字翻页"
+        ui.text(12, self.h - self.ui.BAR_H - 20, foot, MUTED, 0.65)
+        self.draw_bar(main_label, color, notes)
+        ui.show()                                   # 画布推到屏幕
+
+    # ------------------------------------------------------------ 状态切换
+    def to_preview(self):
+        if os.environ.get("PINEACAM_EE_TRACE"):
+            import traceback
+            log.info("TRACE to_preview <- %s", " <- ".join(f"{f.name}:{f.lineno}" for f in traceback.extract_stack()[-4:-1]))
+        self.stop_worker()
+        self.error, self.answer = "", None
+        self.state = "preview"
+        self.preview_since = time.monotonic()
+        self.page = 0
+        if self.cam is None and not self.using_test_image():
+            if not self.open_camera():
+                self.flash("摄像头打不开：先退出其他用摄像头的应用", RED)
+
+    def begin_question(self, preset=None):
+        jpeg = None
+        self.photo, self.photo_small = None, None
+        if self.using_test_image():
+            with open(self.auto_image, "rb") as f:
+                jpeg = f.read()
+        else:
+            if self.cam is None:
+                self._aborted("正在打开摄像头，请稍等一下再点")
+                self.open_camera()
+                return
+            self.read_frame()
+            if self.last_img is None:
+                self._aborted("还没拿到画面，稍等一下再试")
+                return
+            jpeg = self.last_img.to_jpeg(int(self.cfg["jpeg_quality"])).to_bytes()
+            try:
+                self.photo = self.last_img.copy()       # 定格；摄像头关闭后原缓冲会被回收
+            except Exception:
+                self.photo = None
+            self.close_camera()
+        self.state, self.status, self.page = "think", "识别中…" if preset is None else "分析中…", 0
+        self.start_worker(self._ask, None, jpeg, preset)
+
+    def _aborted(self, message, color=RED):
+        self.flash(message, color)
+        self.preview_since = time.monotonic()      # 自动提问：等下一个周期再试，绝不空转
+
+    def on_main(self):
+        if self.busy:                                   # 思考/播报中：取消并回到预览
+            self.to_preview()
+        elif self.state == "listen":
+            if self.listener is not None:
+                self.listener.stop()
+        elif self.state == "preview":
+            if not self.asr.ready:
+                self.flash(self.asr.error or "语音引擎还在加载，先用下面的快捷提问", AMBER)
+                return
+            beep(duration=0.07, freq=1320, volume=40)   # 先响再录，避免提示音被当成说话声
+            time.sleep(0.25)
+            self.listener = Listener(mic_volume=int(self.cfg["ee_mic_volume"]))
+            self.listener.start()
+            self.state = "listen"
+        else:
+            self.to_preview()
+
+    def on_notes(self):
+        if self.busy or self.state == "listen":
+            return
+        if self.session.is_empty():
+            self.flash("还没有问答记录，先问一个问题", AMBER)
+            return
+        self.close_camera()
+        self.state, self.status, self.page = "think", "整理笔记中…", 0
+        self.start_worker(self._make_notes)
+
+    def on_listen_finished(self):
+        l, self.listener = self.listener, None
+        log.info("录音结束 state=%s 音频=%.1fs %s", l.state, len(l.pcm) / 32000.0, l.error or "")
+        if l.state == "done":
+            threading.Thread(target=beep, kwargs={"duration": 0.07, "freq": 880, "volume": 40}, daemon=True).start()
+            self.begin_question()
+        else:
+            if l.state == "empty":
+                self.flash("没听到声音，点「提问」后再说一次", AMBER)
+            else:
+                self.flash(l.error or "录音失败", RED)
+            self.state = "preview"
+
+    # ------------------------------------------------------------ 主循环
+    def run(self):
+        try:
+            with busy_guard():
+                self._loop()
+        finally:
+            try:
+                self.stop_worker()
+                if self.listener is not None:
+                    self.listener.stop()
+                self.close_camera()
+                self.asr.close()
+                self.ui.close()
+            finally:
+                if clear_busy():
+                    resume_updater()
+
+    def _loop(self):
+        ui = self.ui
+        self.to_preview()
+        shown = None                                   # 回答页/笔记页上次绘制的内容指纹
+        beat, frames = time.monotonic(), 0             # 心跳：每 15s 报一次运行状态，排查“界面没反应”
+        while not app.need_exit():
+            if self.state == "preview":
+                ui.buttons = [self.btn_main, self.btn_notes, self.btn_exit] + self.chips
+            elif self.state == "listen":
+                ui.buttons = [self.btn_main, self.btn_exit]
+            else:
+                ui.buttons = [self.btn_main, self.btn_exit, self.page_btn]
+                if self.state == "answer" and not self.busy:
+                    ui.buttons.insert(1, self.btn_notes)
+            bid = ui.poll()
+            if bid == "exit":
+                break
+            if bid == "main":
+                self.on_main()
+            elif bid == "notes":
+                self.on_notes()
+            elif bid == "page":
+                self.page += 1
+            elif bid and bid.startswith("chip:") and self.state == "preview" and not self.busy:
+                self.begin_question(CHIPS[int(bid[5:])][1])
+
+            if self.state == "preview":
+                self.read_frame()
+                if self.cam is None and not self.using_test_image():
+                    time.sleep(0.5)
+                    self.open_camera()                 # 摄像头掉线（读帧异常后）：自动重开
+                if self.auto_questions and time.monotonic() - self.preview_since >= self.auto_delay:
+                    q = self.auto_questions[self.auto_index % len(self.auto_questions)]
+                    self.auto_index += 1
+                    log.info("自动提问: %s", q)
+                    self.begin_question(q)
+                    continue
+                self.draw_preview()
+            elif self.state == "listen":
+                self.read_frame()
+                if self.listener is not None and self.listener.finished.is_set():
+                    self.on_listen_finished()
+                    continue
+                self.draw_preview(listening=True)
+            elif self.state == "think":
+                self.draw_result("取消", AMBER)
+            elif self.state == "answer":
+                if self.busy:
+                    self.draw_result("停止", AMBER)
+                else:
+                    if self.auto_questions and not self.error:
+                        if self.auto_notes and not self.notes_done and self.auto_index >= len(self.auto_questions) \
+                                and time.monotonic() - self.done_at >= AUTO_RETURN_S:
+                            self.notes_done = True
+                            self.on_notes()
+                            continue
+                        if time.monotonic() - self.done_at >= AUTO_RETURN_S:
+                            self.to_preview()
+                            continue
+                    fingerprint = (self.page, self.error, id(self.answer), len(self.session.turns))
+                    if fingerprint != shown:
+                        shown = fingerprint
+                        self.draw_result("再问", RED if self.error else ACCENT, notes=True)
+            elif self.state == "notes":
+                fingerprint = (self.page, self.note_path)
+                if fingerprint != shown:
+                    shown = fingerprint
+                    self.draw_result("返回", ACCENT)
+            if time.monotonic() - beat >= 15:
+                log.info("心跳：状态=%s 摄像头=%s 15秒出帧=%d ASR就绪=%s busy=%s", self.state,
+                         self.cam is not None, self.frames, self.asr.ready, self.busy)
+                beat, self.frames = time.monotonic(), 0
+            time.sleep(0.03)

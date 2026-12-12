@@ -1,0 +1,4 @@
+# 部署到 Linux 板子的脚本和配置，统一用 LF 换行
+* text=auto eol=lf
+*.png binary
+*.jpg binary

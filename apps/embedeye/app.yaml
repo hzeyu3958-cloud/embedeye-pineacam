@@ -1,0 +1,15 @@
+id: embedeye
+name: EmbedEye
+name[zh]: EmbedEye 实验助教
+version: 0.1.0
+icon: icon.png
+author: you
+desc: "Embedded-lab AI assistant - ask by voice, it looks at your board, code or error, checks the knowledge base and answers"
+desc[zh]: "对着开发板、代码或报错窗口提问：看画面、查知识库，给出结论、原因和检查步骤"
+files:
+  - app.yaml
+  - main.py
+  - icon.png
+  - embedeye
+  - kb
+  - pcamp
