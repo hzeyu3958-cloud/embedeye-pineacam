@@ -29,7 +29,7 @@ pip install -r requirements.txt
 python -m pytest tests -q
 ```
 
-预期全部通过（当前 69 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
+预期全部通过（当前 89 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
 所以 `apps/embedeye` 的整个流程——录音、拍照、路由、检索、请求、解析、落盘、串口——都能在电脑上跑。
 
 单独看某一块：
@@ -38,6 +38,8 @@ python -m pytest tests -q
 python -m pytest tests/test_t1_pipeline.py -q     # 诊断流程（纯函数，不碰 maix）
 python -m pytest tests/test_t3_records.py -q      # 记录落盘和回放
 python -m pytest tests/test_t4_cases.py -q        # 12 个用例的完整性
+python -m pytest tests/test_t7_checkup.py -q      # 整板体检：四项本地判定 + 板端展示
+python -m pytest tests/test_t7_identify.py -q     # 指着问：路由不抢已有意图、照片送到模型
 python tools/test_kb.py                           # 知识库检索自测
 ```
 
@@ -200,4 +202,4 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
 3. `samples/records/` 里还没有真实的回放记录。
 4. 盲评没有打分，`eval/` 里没有结果。
 
-这四件事没做完之前，仓库里能验证的只有电脑端流程：69 条测试、知识库自测、回放逻辑。
+这四件事没做完之前，仓库里能验证的只有电脑端流程：89 条测试、知识库自测、回放逻辑。

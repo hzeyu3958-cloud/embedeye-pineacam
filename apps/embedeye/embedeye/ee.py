@@ -79,6 +79,7 @@ class EmbedEyeApp:
         self.done_at = 0.0
 
         self.question = ""
+        self.intent = ""
         self.intent_label = ""
         self.answer = None
         self.error = ""
@@ -197,6 +198,7 @@ class EmbedEyeApp:
         job = Job()
         self.job = job
         self.busy, self.error, self.answer, self.status = True, "", None, ""
+        self.intent = ""
         self.done_at = 0.0
         self.worker = threading.Thread(target=self._run_job, args=(job, target, args),
                                        name="ee-worker", daemon=True)
@@ -256,6 +258,8 @@ class EmbedEyeApp:
             serial_text = self.serial_snapshot()
             result = pipeline.diagnose(self.client, self.kb, self.question, jpeg,
                                        serial_text=serial_text,
+                                       serial_info=self._serial_info(),
+                                       on_stage=lambda stage: self._set_status(job, stage),
                                        history=self.session.context(),
                                        model=self.cfg["ee_model"])
             if not self.alive(job):
@@ -263,6 +267,7 @@ class EmbedEyeApp:
             if result.answer.is_empty():
                 raise RuntimeError("模型没有返回有效内容，请再问一次")
             self.last_result = result
+            self.intent = result.intent
             self.intent_label = result.intent_label
             self.answer = result.answer
             self.session.add(self.question, result.answer)
@@ -280,6 +285,11 @@ class EmbedEyeApp:
             self._fail(f"{type(exc).__name__}: {str(exc)[:90]}", job)
             log.exception("提问流程异常")
 
+    def _set_status(self, job, text):
+        """把“正在查哪一项”显示到界面上（体检用）；这次提问作废后不再写。"""
+        if self.alive(job):
+            self.status = text
+
     def serial_snapshot(self):
         """提问时的串口快照；没接串口或串口打不开时返回空串，不影响提问。"""
         probe = self.serial
@@ -290,6 +300,17 @@ class EmbedEyeApp:
         except Exception as exc:
             log.warning("读串口快照失败: %s", exc)
             return ""
+
+    def _serial_info(self):
+        """串口探针的状态；没启用串口返回 None，体检据此区分“未启用”和“没收到数据”。"""
+        probe = self.serial
+        if probe is None:
+            return None
+        try:
+            return probe.info()
+        except Exception as exc:
+            log.warning("读串口状态失败: %s", exc)
+            return {}
 
     def serial_hint(self):
         """串口没读到内容时给界面的提示；正常、或没启用串口时返回空串。"""
@@ -307,10 +328,10 @@ class EmbedEyeApp:
     def _save_record(self, result, jpeg, serial_text):
         """把这次提问存到 data/records/<时间戳>/；写失败只打日志，不影响回答。"""
         try:
-            info = self.serial.info() if self.serial is not None else {}
+            info = self._serial_info() or {}
             directory = records.new_dir(self.data_dir, tag="board")
             records.save(directory, self.question, result, jpeg=jpeg, serial_text=serial_text,
-                         use_kb=True, baud=info.get("baud"),
+                         use_kb=result.intent != "checkup", baud=info.get("baud"),
                          baud_switched=info.get("switched", False),
                          serial_ok=info.get("ok", True))
         except Exception as exc:
@@ -450,6 +471,16 @@ class EmbedEyeApp:
         a = self.answer
         if a is None:                              # 笔记失败等情况下可能没有回答，不能崩
             return [("没有可显示的内容", AMBER, 0.8), ("点「提问」再问一次", MUTED, 0.8)]
+        if self.intent == "checkup" and a.causes:  # 体检：四项逐条配色，异常红、正常绿、待看图确认黄
+            items = [("问：" + self.question, MUTED, 0.72),
+                     ("总体结论", AMBER, 0.72), (a.conclusion, FG, 0.9),
+                     ("体检结果", AMBER, 0.72)]
+            for cause in a.causes:
+                color = RED if "异常" in cause else (ACCENT if "正常" in cause else AMBER)
+                items.append(("· " + cause, color, 0.8))
+            if a.steps:
+                items += [("建议", AMBER, 0.72)] + [(f"{i}. {s}", FG, 0.82) for i, s in enumerate(a.steps, 1)]
+            return items
         return ([("问：" + self.question, MUTED, 0.72), ("结论", AMBER, 0.72), (a.conclusion, FG, 0.9),
                  ("可能原因", AMBER, 0.72)] + [("· " + c, FG, 0.8) for c in a.causes] +
                 [("检查步骤", AMBER, 0.72)] + [(f"{i}. {s}", FG, 0.85) for i, s in enumerate(a.steps, 1)])

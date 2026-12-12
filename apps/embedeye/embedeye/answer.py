@@ -38,6 +38,34 @@ def system_prompt(has_serial=False):
     return SYSTEM.format(sources=SOURCES_NO_SERIAL)
 
 
+# 整板体检用的是另一套提示词：不用回答提问，只按四项出结论。
+CHECKUP_SYSTEM = (
+    "你是嵌入式实验现场的 AI 助教 EmbedEye，正在给一块开发板做整板体检。"
+    "用户不需要提问，你只要照【体检数据】和【画面】出一份体检结果。\n"
+    "规则：\n"
+    "1. 【体检数据】是相机端已经测到的，可以直接引用；里面的数字、返回值、波特率不许改，也不许补。\n"
+    "2. 【画面】里能看到的只有：板载 LED 和外接 LED 亮不亮、OLED 屏幕有没有显示。"
+    "看不清就说看不清，绝不编造引脚、型号和寄存器值。\n"
+    "3. 四项必须逐项给结论，状态只用“正常 / 异常 / 不确定”，后面跟一句证据。\n"
+    "4. 只用中文（专有名词、函数名、寄存器名保留原文），不用 Markdown 符号。\n"
+    "5. 严格按下面的格式输出，不要有任何其他内容：\n"
+    "【结论】一句话说整块板能不能用\n"
+    "【体检结果】串口：…；启动日志：…；指示灯：…；屏幕：…（一段话，用分号分隔四项，每项以名称开头）\n"
+    "【建议】\n1. \n2. \n3. \n"
+    "【口播】用一两句口语说出最要紧的一项，不超过60字"
+)
+
+
+def checkup_messages(question, evidence, has_image=True):
+    """体检的消息：本地测到的四项证据 + 照片，要求模型逐项给结论。"""
+    parts = [f"【体检请求】{question}",
+             "【画面】" + ("见附图，是这块板当前的样子。" if has_image
+                          else "这次没有画面，看不到灯和屏幕，只能依据体检数据。"),
+             "【体检数据】相机端已测到（可直接引用，数字不要改）：\n" + evidence]
+    return [{"role": "system", "content": CHECKUP_SYSTEM},
+            {"role": "user", "content": "\n\n".join(parts)}]
+
+
 @dataclass
 class Answer:
     conclusion: str = ""
@@ -141,7 +169,7 @@ def parse(text):
     text = (text or "").strip()
     a = Answer(raw=text)
     a.conclusion = _clean(_split_block("结论", text))
-    a.causes = _split_causes(_split_block("可能原因|原因", text))
+    a.causes = _split_causes(_split_block("可能原因|原因|体检结果|分项结果", text))
     a.steps = _split_list(_split_block("检查步骤|步骤|操作步骤|建议", text))
     a.oral = _clean(_split_block("口播", text))
     if not a.conclusion:                       # 退路：首个非空行当结论

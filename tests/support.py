@@ -27,12 +27,13 @@ class FakeClient:
 
     key = "test-key"
 
-    def __init__(self, block_on=None, fail_with=None):
+    def __init__(self, block_on=None, fail_with=None, reply=None):
         self.questions = []
         self.images = []
         self.gate = threading.Event()
         self.block_on = block_on
         self.fail_with = fail_with
+        self.reply = reply
         self.lock = threading.Lock()
 
     def complete(self, model, messages, max_tokens=600, images=None):
@@ -45,6 +46,8 @@ class FakeClient:
             return ANSWER_OK.format(word="旧")
         if self.fail_with is not None:
             raise self.fail_with
+        if self.reply is not None:
+            return self.reply
         return ANSWER_OK.format(word="新")
 
     def release(self):
