@@ -210,7 +210,8 @@ def diagnose(client, kb, question, jpeg=None, serial_text="", use_kb=True, histo
     if intent == "checkup":
         report = checkup(serial, serial_info, on_stage=on_stage)
         messages = ans.checkup_messages(question, report.text, has_image=use_image,
-                                        before_text=before_text)
+                                        before_text=before_text,
+                                        still_bad=has_problem(report))
     else:
         messages = ans.build_messages(question, label, router.FOCUS.get(intent, ""), snippets,
                                      list(history), has_image=use_image, serial_text=serial)

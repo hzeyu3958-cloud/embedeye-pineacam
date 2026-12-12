@@ -37,6 +37,11 @@ GOOD_REPLY = """【结论】这块板基本正常。
 【建议】1. 按一下按键看日志有没有变化。
 【口播】板子基本正常。"""
 
+STILL_BAD_REPLY = """【结论】故障仍然存在：复位之后启动日志里又出现 HardFault。
+【体检结果】串口：正常，读到 4 行日志，波特率 115200；启动日志：异常，日志里出现 HardFault；指示灯：待看图确认，日志里 led 在翻转；屏幕：待看图确认，oled fill ret=0
+【建议】1. 先查触发条件，别急着重烧。
+【口播】故障还在，复位没解决。"""
+
 
 class FakePinmap:
     def __init__(self):
@@ -521,3 +526,25 @@ def test_a_model_that_already_says_it_is_not_duplicated(board_app):
     answer = board_app.last_result.answer
     assert answer.conclusion.count("复位前") == 1
     assert answer.oral.count("暂时") == 1
+
+
+def test_fault_that_survives_the_reset_is_not_called_temporary_normal(board_app):
+    """复位没解决问题：结论和口播都必须说“故障仍然存在”，不能说“暂时正常”。"""
+    serial = FakeSerial(HARDFAULT)
+    board_app.serial = serial
+    board_app.reset = FakeReset(serial, boot=HARDFAULT)      # 复位之后又 HardFault
+    board_app.client = SequencedClient([BAD_REPLY, STILL_BAD_REPLY])
+
+    _ask_checkup(board_app)
+
+    result = board_app.last_result
+    assert pipeline.has_problem(result.checkup) is True, "复位后还是坏的，不能被洗白"
+
+    answer = result.answer
+    assert "暂时正常" not in answer.conclusion
+    assert "暂时正常" not in answer.oral
+    assert "故障仍然存在" in answer.conclusion
+
+    prompt = board_app.client.prompts[1]
+    assert "故障仍然存在" in prompt
+    assert "暂时正常，复位前出现过" not in prompt, "这种情况不该让模型写“暂时正常”"

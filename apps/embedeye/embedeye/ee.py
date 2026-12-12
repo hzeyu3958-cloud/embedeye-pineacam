@@ -394,9 +394,11 @@ class EmbedEyeApp:
     def _mark_temporary(self, again, before):
         """复位后正常，结论也要写“暂时正常，复位前出现过 X”。
 
-        模型偶尔不照提示词写，这里补一刀：复位只是把现场清掉，不等于故障不存在
+        复位后还有异常就别加这句：那是“故障仍然存在”，说成“暂时正常”反而是错的最严重的一种
         （F08 按键才触发，复位后当然看不到）。
         """
+        if pipeline.has_problem(again.checkup):
+            return
         checkup_before = getattr(before, "checkup", None)
         if checkup_before is None:
             return
