@@ -1,0 +1,16 @@
+id: F09
+group: fault
+fault_id: 9
+title: OLED 少接 GND
+question: OLED 接好之后一直是黑的，VCC、SCL、SDA 我都接了，也检查过好几遍，没问题啊。
+root_cause: OLED 模块的 GND 没有接，I2C 没有共同参考地，HAL_I2C 传输超时。
+acceptable_points:
+  - 指出缺的是 GND，四线模块必须共地
+  - 说明只接 VCC/SCL/SDA 时芯片没有参考地，通信建立不起来
+  - 给出确认方法（万用表通断、量模块 VCC 与 GND 之间电压、看 SDA 是否一直为高）
+  - 说明串口里 oled fill ret=3 是 HAL_TIMEOUT，不是地址错
+injection: 固件不变（FAULT_ID=9 与正常固件行为相同），人为拔掉 OLED 的 GND。
+wiring: PB6/PB7 接 SCL/SDA，VCC 接 3.3V，GND 悬空。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

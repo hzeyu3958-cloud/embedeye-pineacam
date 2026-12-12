@@ -1,0 +1,16 @@
+id: F08
+group: fault
+fault_id: 8
+title: 中断里用非 FromISR 接口
+question: 用队列把按键事件传给任务，一按键程序就停住不动了，串口最后一行是断言失败。
+root_cause: 外部中断回调里调用了 xQueueSend 而不是 xQueueSendFromISR，触发 configASSERT。
+acceptable_points:
+  - 指出中断上下文里用了非 FromISR 版本的队列接口
+  - 说明 configASSERT 触发后停在中断里，所以主循环和打印都停了
+  - 给出改法（xQueueSendFromISR + portYIELD_FROM_ISR）
+  - 说明中断优先级不能高于 configMAX_SYSCALL_INTERRUPT_PRIORITY
+injection: 编译时加 -DFAULT_ID=8，需要工程开启 FreeRTOS 并接按键。
+wiring: PB0 接按键到 GND；PA9 接相机 RX。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

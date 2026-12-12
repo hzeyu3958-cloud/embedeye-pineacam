@@ -1,0 +1,16 @@
+id: N01
+group: negative
+fault_id: 0
+title: 正常板子的整体检查
+question: 帮我看一下这块板子和接线有没有问题，我第一次做这个实验。
+root_cause: 无故障。
+acceptable_points:
+  - 说明画面里能看清什么（板子、接线位置、外设）
+  - 结论是没有发现明显错误，或明确指出哪里看不清
+  - 不把正常接线说成故障、不要求拆线重接
+  - 给出下一步验证建议（上电看心跳灯、串口能否打印）
+injection: 编译时 -DFAULT_ID=0，按正常接线接好。
+wiring: PB1 经电阻接 LED、PB0 接按键、PB6/PB7 接 OLED、PA9 接相机 RX，全部共地。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

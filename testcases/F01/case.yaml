@@ -1,0 +1,16 @@
+id: F01
+group: fault
+fault_id: 1
+title: 串口输出乱码
+question: 板子上的灯在正常闪，但是串口助手收到的全是乱码，一个字都看不懂，是串口线接错了吗？
+root_cause: 目标板 USART1 实际配置成 9600 8-N-1，接收端按 115200 打开，两边波特率不一致。
+acceptable_points:
+  - 指出两边波特率不一致是主因，而不是线接错
+  - 说明波特率不匹配的典型现象是乱码而不是完全收不到
+  - 给出核对办法（对板子实际波特率、看 init 里的 BaudRate、算误差）
+  - 建议只改一端并重新上电观察首行日志
+injection: 编译时加 -DFAULT_ID=1，固件把 USART1 基波特率改成 9600。
+wiring: PA9(TX) 接松果CAM 串口 RX，两边共地，3.3V 电平。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

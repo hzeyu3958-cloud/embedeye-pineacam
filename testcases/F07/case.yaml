@@ -1,0 +1,16 @@
+id: F07
+group: fault
+fault_id: 7
+title: 任务栈溢出
+question: 加了 FreeRTOS 以后跑一会儿就卡死，串口最后打印的是 task overflow 加一个任务名。
+root_cause: 创建任务时栈只有 24 字，任务里用了 64 字节的局部数组，栈被写穿。
+acceptable_points:
+  - 指出任务栈开得太小，局部大数组直接压在任务栈上
+  - 说明 configCHECK_FOR_STACK_OVERFLOW 和 vApplicationStackOverflowHook 的作用
+  - 给出改法（加大栈、把大数组改成 static 或堆、用 uxTaskGetStackHighWaterMark 量余量）
+  - 说明溢出后系统会被钩子停住，不是普通死循环
+injection: 编译时加 -DFAULT_ID=7，需要工程开启 FreeRTOS（configCHECK_FOR_STACK_OVERFLOW=2）。
+wiring: 只用 PA9 接相机 RX 和共地。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

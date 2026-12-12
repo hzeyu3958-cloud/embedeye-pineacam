@@ -1,0 +1,16 @@
+id: F02
+group: fault
+fault_id: 2
+title: 外接 LED 不亮，板载 LED 正常
+question: 我在 PB1 上接了一个 LED，程序里 PB1 也置高了，但是灯就是不亮。板载的那个灯倒是正常在闪。
+root_cause: MX_GPIO_Init 里漏了 __HAL_RCC_GPIOB_CLK_ENABLE()，GPIOB 时钟没开，PB1 的模式配置和输出都不生效。
+acceptable_points:
+  - 把原因定位到 GPIOB 端口时钟未使能
+  - 说明时钟没开时写 ODR 不会有电平变化，现象和根本没接线一样
+  - 给出检查方法（__HAL_RCC_GPIOB_CLK_ENABLE、RCC->APB2ENR 的 IOPB 位）
+  - 说明同一端口其它引脚会一起失效，可用来对照判断
+injection: 编译时加 -DFAULT_ID=2，固件跳过 GPIOB 时钟使能。
+wiring: PB1 经 1k 限流电阻接 LED 到 GND；PC13 板载 LED 不动。
+serial_expected: 弱
+photo: photo.jpg
+serial: serial.txt

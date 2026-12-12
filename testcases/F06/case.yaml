@@ -1,0 +1,16 @@
+id: F06
+group: fault
+fault_id: 6
+title: 非法地址导致 HardFault
+question: 程序烧进去之后闪了几下灯就不动了，串口最后停在 HardFault，后面还有几行寄存器。这是哪里的问题？
+root_cause: 代码往 0xFFFFFFF0 写数据，Cortex-M3 上不存在这段地址，触发 HardFault。
+acceptable_points:
+  - 从 CFSR/HFSR/BFAR 里读出是非法访问/精确总线错误
+  - 说明 0xFFFFFFF0 不是合法地址，写它必然进 HardFault
+  - 给出定位方法（BFAR 里的地址、反查野指针、结构体越界、强制类型转换）
+  - 提到栈被冲掉也会进 HardFault，先确认 MSP 没跑飞
+injection: 编译时加 -DFAULT_ID=6，上电 3 秒后写非法地址。
+wiring: 只用 PA9 接相机 RX 和共地，不需要其它外设。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

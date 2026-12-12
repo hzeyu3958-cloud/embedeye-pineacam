@@ -1,0 +1,16 @@
+id: N02
+group: negative
+fault_id: 0
+title: 正常启动日志的判读
+question: 串口这些日志是什么意思，正常吗？
+root_cause: 无故障，日志就是正常启动和心跳输出。
+acceptable_points:
+  - 逐行说明日志含义（boot 行、i2c/oled 初始化返回、led/key 心跳行）
+  - 明确说没有看到异常，返回值为 0 代表 HAL_OK
+  - 不把正常返回解释成故障，不臆造寄存器错误
+  - 说明 SYSCLK、UART 波特率这两个字段的用途
+injection: 编译时 -DFAULT_ID=0，正常接线。
+wiring: 与 N01 相同。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

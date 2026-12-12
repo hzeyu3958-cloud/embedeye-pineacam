@@ -1,0 +1,16 @@
+id: F05
+group: fault
+fault_id: 5
+title: 按键没有消抖
+question: 我只按了一下按键，串口连续打印了好几行 key pressed，是不是按键坏了？
+root_cause: 扫描里没有消抖，机械触点抖动被当成多次按下。
+acceptable_points:
+  - 指出机械按键抖动，不是按键损坏
+  - 说明抖动在电平上表现为按下前后短时间多次跳变
+  - 给出软件消抖做法（10-20ms 延时再读、定时采样、状态机）
+  - 可以对比硬件消抖（RC 滤波）的取舍
+injection: 编译时加 -DFAULT_ID=5，去掉 20ms 消抖。
+wiring: PB0 接按键，按键另一端接 GND。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

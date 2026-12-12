@@ -1,0 +1,16 @@
+id: F10
+group: fault
+fault_id: 10
+title: 外接 LED 极性接反
+question: PB1 上接了一个 LED，程序里每 500 毫秒翻转一次，灯完全不亮，板载的灯正常。
+root_cause: 外接 LED 正负极接反，PB1 输出高电平时 LED 处于反偏，不会导通。
+acceptable_points:
+  - 指出 LED 有极性，可能接反了
+  - 说明怎么认极性（长短脚、内部支架大小、万用表二极管档）
+  - 提到限流电阻必须串，以及拉电流与灌电流的接法差异
+  - 建议脱离 MCU 单独测一次 LED（3.3V 串 1k）
+injection: 固件不变（FAULT_ID=10 与正常固件行为相同），人为把外接 LED 正负极对调。
+wiring: PB1 经 1k 电阻接 LED，LED 正负极对调。
+serial_expected: 否
+photo: photo.jpg
+serial: serial.txt

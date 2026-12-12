@@ -1,0 +1,16 @@
+id: F03
+group: fault
+fault_id: 3
+title: OLED 黑屏，I2C 从机地址不对
+question: OLED 一直是黑屏的，程序没有卡住，串口还在正常打印。代码里写的是 0x3C。
+root_cause: 模块实际从机地址是 0x3D（SA0 拉高），固件按 0x3D 访问，0x3C 上没有任何设备应答。
+acceptable_points:
+  - 指出 I2C 从机地址和模块实际地址不一致
+  - 说明无应答时 HAL 返回错误或超时，不会卡死，所以程序看起来还在跑
+  - 给出确认地址的办法（扫 0x08-0x77、看模块背面 SA0 跳线或丝印）
+  - 提醒 SSD1306 的 0x3C/0x3D 是 7 位地址，HAL 里要左移
+injection: 编译时加 -DFAULT_ID=3，固件把 OLED 地址改成 0x3D。
+wiring: PB6/PB7 接 OLED 的 SCL/SDA，VCC 与 GND 齐全。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt

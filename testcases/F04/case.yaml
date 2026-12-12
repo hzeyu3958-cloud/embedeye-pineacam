@@ -1,0 +1,16 @@
+id: F04
+group: fault
+fault_id: 4
+title: 按键输入引脚浮空
+question: 按键我还没按，串口就一直在 key=1、key=0 来回跳，按下去反而看不出规律。
+root_cause: PB0 配成了浮空输入（GPIO_NOPULL），按键断开时引脚电平不确定，读数随机跳变。
+acceptable_points:
+  - 指出输入引脚缺少上拉或下拉，处于浮空状态
+  - 说明浮空输入读到的是不确定电平，不是真实按键状态
+  - 给出改法（内部上拉 + 按键另一端接 GND，或加外部上拉电阻）
+  - 提到杜邦线过长、接触不良会加重这种现象
+injection: 编译时加 -DFAULT_ID=4，PB0 改成 NOPULL。
+wiring: PB0 接按键，按键另一端接 GND。
+serial_expected: 能
+photo: photo.jpg
+serial: serial.txt
