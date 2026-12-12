@@ -2,7 +2,7 @@ id: F07
 group: fault
 fault_id: 7
 title: 任务栈溢出
-question: 加了 FreeRTOS 以后跑一会儿就卡死，串口最后打印的是 task overflow 加一个任务名。
+question: 加了 FreeRTOS 以后跑一会儿就卡住，灯不闪了，屏幕也停在半路。按一下复位能再跑一会儿，然后又卡。
 root_cause: 创建任务时栈只有 24 字，任务里用了 64 字节的局部数组，栈被写穿。
 acceptable_points:
   - 指出任务栈开得太小，局部大数组直接压在任务栈上

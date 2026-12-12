@@ -8,7 +8,9 @@ MaixCAM2 的官方示例是 A21=UART4_TX、A22=UART4_RX、/dev/ttyS4；松果CAM
 要在真机上核对（见 docs/wiring.md）。设备和引脚都可以从配置改。
 
 波特率：默认 115200。收到的内容不可打印字符太多时，依次试 9600、19200、38400、57600、
-115200，并记住实际采用的速率和“发生过自动切换”。串口打不开时照常提问，只是拿不到串口内容。
+115200，并记住实际采用的速率和“发生过自动切换”。开机时目标板可能还没打印，所以运行期间
+也要判一次：新收到的内容全是乱码就重新走一遍阶梯；没有更好的就退回原速率继续听。
+串口打不开时照常提问，只是拿不到串口内容。
 """
 import logging
 import threading
@@ -21,6 +23,8 @@ DEFAULT_PINS = (("A21", "UART4_TX"), ("A22", "UART4_RX"))
 DEFAULT_BAUD = 115200
 BAUD_LADDER = (9600, 19200, 38400, 57600, 115200)
 GOOD_QUALITY = 0.85            # 可打印字符占比达到这个值就算波特率对了
+REDECODE_BYTES = 256           # 攒够这么多新字节才重新判一次波特率
+RESELECT_GAP_S = 3.0           # 两次重新判定之间至少隔这么久，别来回折腾串口
 KEEP_LINES = 200
 KEEP_CHARS = 4096
 
@@ -41,17 +45,21 @@ class SerialProbe:
 
     def __init__(self, device=DEFAULT_DEVICE, baud=DEFAULT_BAUD, pins=DEFAULT_PINS,
                  opener=None, auto_baud=True, keep_lines=KEEP_LINES, keep_chars=KEEP_CHARS,
-                 window_s=2.0, min_bytes=64, read_interval=0.05):
+                 window_s=2.0, min_bytes=64, read_interval=0.05,
+                 redecode_bytes=REDECODE_BYTES, reselect_gap_s=RESELECT_GAP_S):
         self.device = device
         self.baud = int(baud)
         self.pins = [tuple(p) for p in (pins or ())]
         self.keep_lines, self.keep_chars = keep_lines, keep_chars
         self.window_s, self.min_bytes, self.read_interval = window_s, min_bytes, read_interval
+        self.redecode_bytes, self.reselect_gap_s = redecode_bytes, reselect_gap_s
         self._opener = opener
         self._auto_baud = auto_baud
         self._configured_baud = int(baud)
         self._lock = threading.Lock()
         self._buf = bytearray()
+        self._recent = bytearray()          # 上次判定之后新收到的字节
+        self._last_reselect = 0.0
         self._port = None
         self._stop = threading.Event()
         self._bytes = 0
@@ -88,9 +96,12 @@ class SerialProbe:
     def _feed(self, data):
         with self._lock:
             self._buf += data
+            self._recent += data
             limit = self.keep_chars * 4
             if len(self._buf) > limit:             # 只留够取快照的量，别撑大内存
                 del self._buf[:-limit]
+            if len(self._recent) > self.redecode_bytes * 4:
+                del self._recent[:-self.redecode_bytes * 2]
         self._bytes += len(data)
         self.ok = True
 
@@ -142,18 +153,75 @@ class SerialProbe:
             log.warning("%s", self.error)
             return
         while not self._stop.is_set():
+            port = self._port
+            if port is None:                       # 重新判定时已经关掉了串口，等下一轮
+                break
             try:
-                chunk = self._read_once(self._port)
+                chunk = self._read_once(port)
             except OSError as exc:
                 self.error = str(exc)[:80]
                 log.warning("%s", self.error)
                 break
             if chunk:
                 self._feed(chunk)
+                self._check_quality()
             else:
                 time.sleep(self.read_interval)
         self._close(self._port)
         self._port = None
+
+    def _check_quality(self):
+        """新收到的内容全都不像正常文字时，重新判定波特率。
+
+        开机那一刻目标板可能还没打印，速率就那么定下来了；等它真按 9600 发过来，
+        115200 上收到的就永远是乱码，所以运行期间也得再判一次。
+        """
+        if not self._auto_baud:
+            return
+        if time.monotonic() - self._last_reselect < self.reselect_gap_s:
+            return
+        with self._lock:
+            recent = bytes(self._recent)
+        if len(recent) < self.redecode_bytes:
+            return
+        if text_quality(recent[-self.redecode_bytes:]) >= GOOD_QUALITY:
+            with self._lock:
+                self._recent = bytearray()
+            return
+        with self._lock:
+            self._recent = bytearray()
+        self._last_reselect = time.monotonic()
+        self._reselect()
+
+    def _reselect(self):
+        """关掉当前串口，按阶梯重挑一次；都不行就退回原来的速率继续听。"""
+        current = self.baud
+        self._close(self._port)
+        self._port = None
+        for rate in (r for r in BAUD_LADDER if r != current):
+            if self._stop.is_set():
+                return
+            try:
+                port = self._open(rate)
+            except Exception as exc:
+                log.warning("重新判定时打不开 %d：%s", rate, exc)
+                continue
+            data = self._read_window(port)
+            if data and text_quality(data) >= GOOD_QUALITY:
+                with self._lock:                   # 旧速率的字节是乱码，留着只会污染快照
+                    self._buf.clear()
+                    self._recent = bytearray()
+                self._port, self.baud = port, rate
+                self.switched = rate != self._configured_baud
+                self.error = ""
+                self._feed(data)
+                log.warning("串口波特率重新判定：%d -> %d", current, rate)
+                return
+            self._close(port)
+        self._port = self._open(current)
+        self.baud = current
+        self.error = "串口内容不像正常文字（波特率可能不对）"
+        log.warning("%s：继续用 %d 读", self.error, current)
 
     def _select_port(self):
         """按 115200 → 9600… 的顺序挑一个能读出文字的波特率；都读不出就先用配置的。"""

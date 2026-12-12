@@ -2,7 +2,7 @@ id: F05
 group: fault
 fault_id: 5
 title: 按键没有消抖
-question: 我只按了一下按键，串口连续打印了好几行 key pressed，是不是按键坏了？
+question: 我只按了一下按键，程序好像当成按了好多次，串口那边一下子冒出来好几行。板载灯还在正常闪。
 root_cause: 扫描里没有消抖，机械触点抖动被当成多次按下。
 acceptable_points:
   - 指出机械按键抖动，不是按键损坏

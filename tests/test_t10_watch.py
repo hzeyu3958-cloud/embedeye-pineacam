@@ -1,0 +1,141 @@
+"""T10 主动发现：不用等用户开口，板子出问题时预览页自己提示一行。
+
+关键约束：
+- 只扫最后一个 [boot] 之后的内容（复位恢复正常后，旧日志里的 HardFault 不许再冒出来）；
+- 只说看到的现象，不报根因、不提故障编号；
+- 同一条线索要冷却，别在预览页一秒钟刷一行。
+"""
+import pytest
+
+from embedeye import watch
+
+BOOT_OK = """[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200
+[dbg] oled init ret=0
+[dbg] oled fill ret=0
+[dbg] led=1 key=1"""
+
+HARDFAULT = """[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200
+[dbg] oled init ret=0
+[fault] HardFault
+[fault] CFSR=0x00008200 HFSR=0x40000000 BFAR=0xFFFFFFF0"""
+
+OVERFLOW = """[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200
+[rtos] creating task
+[rtos] task overflow: ovf"""
+
+ASSERT = """[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200
+[rtos] queue ready, press key
+[fatal] assert failed at queue.c:1234"""
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+# ---------------------------------------------------------------- 认得出来
+def test_hardfault_is_noticed():
+    assert "HardFault" in watch.scan(HARDFAULT)
+
+
+def test_task_overflow_is_noticed():
+    assert "task overflow" in watch.scan(OVERFLOW)
+
+
+def test_assert_failure_is_noticed():
+    assert "断言" in watch.scan(ASSERT)
+
+
+def test_garbled_serial_is_noticed():
+    assert "乱码" in watch.scan("\ufffd" * 80)
+
+
+def test_oled_error_is_noticed():
+    text = BOOT_OK.replace("oled fill ret=0", "oled fill ret=3")
+    assert "ret=3" in watch.scan(text)
+
+
+def test_healthy_board_says_nothing():
+    assert watch.scan(BOOT_OK) == ""
+    assert watch.scan("") == ""
+    assert watch.scan(None) == ""
+
+
+# ---------------------------------------------------------------- 只看最后一段
+def test_fault_before_the_last_boot_is_ignored():
+    """复位恢复正常之后，旧日志里的 HardFault 不许再冒出来（演示会翻车的那一条）。"""
+    assert watch.scan(HARDFAULT + "\n" + BOOT_OK) == ""
+
+
+def test_fault_after_a_later_boot_is_still_noticed():
+    assert watch.scan(BOOT_OK + "\n" + HARDFAULT) != ""
+
+
+# ---------------------------------------------------------------- 不刷屏
+def test_the_same_clue_is_not_repeated():
+    clock = FakeClock()
+    watcher = watch.Watcher(cooldown=60, clock=clock)
+    assert watcher.check(HARDFAULT) != ""
+    clock.now += 10
+    assert watcher.check(HARDFAULT) == ""
+    clock.now += 60
+    assert watcher.check(HARDFAULT) != ""
+
+
+def test_a_different_clue_is_reported_right_away():
+    clock = FakeClock()
+    watcher = watch.Watcher(cooldown=60, clock=clock)
+    assert "HardFault" in watcher.check(HARDFAULT)
+    clock.now += 1
+    assert "task overflow" in watcher.check(OVERFLOW)
+
+
+def test_quiet_board_does_not_reset_the_cooldown():
+    clock = FakeClock()
+    watcher = watch.Watcher(cooldown=60, clock=clock)
+    watcher.check(HARDFAULT)
+    clock.now += 10
+    assert watcher.check(BOOT_OK) == ""
+    clock.now += 10
+    assert watcher.check(HARDFAULT) == ""
+
+
+# ---------------------------------------------------------------- 板端
+class FakeSerial:
+    def __init__(self, text):
+        self.text = text
+
+    def snapshot(self):
+        return self.text
+
+    def info(self):
+        return {"ok": True, "baud": 115200, "switched": False, "error": ""}
+
+
+def test_preview_watch_flashes_a_notice(app):
+    app.cfg["ee_serial"] = True
+    app.serial = FakeSerial(HARDFAULT)
+    app.watch_at = 0.0
+
+    message = app.watch_serial()
+
+    assert "HardFault" in message
+    assert "HardFault" in app.notice
+
+
+def test_preview_watch_is_quiet_without_serial(app):
+    app.serial = None
+    assert app.watch_serial() == ""
+    assert app.notice == ""
+
+
+def test_board_that_was_just_reset_is_quiet(app):
+    """复位后的新会话正常：主动发现不能再拿旧日志报警。"""
+    app.cfg["ee_serial"] = True
+    app.serial = FakeSerial(HARDFAULT + "\n" + BOOT_OK)
+    app.watch_at = 0.0
+
+    assert app.watch_serial() == ""

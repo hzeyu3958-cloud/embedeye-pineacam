@@ -2,7 +2,7 @@ id: F08
 group: fault
 fault_id: 8
 title: 中断里用非 FromISR 接口
-question: 用队列把按键事件传给任务，一按键程序就停住不动了，串口最后一行是断言失败。
+question: 用队列把按键事件传给任务，上电后看着都正常，但一按按键整个程序就停住不动了，灯也不闪了。
 root_cause: 外部中断回调里调用了 xQueueSend 而不是 xQueueSendFromISR，触发 configASSERT。
 acceptable_points:
   - 指出中断上下文里用了非 FromISR 版本的队列接口

@@ -14,8 +14,9 @@
 
 /* F01 调试串口被改成 9600（相机按 115200 接收） */
 #define FAULT_UART_BAUD        (FAULT_ID == 1 ? 9600 : 115200)
-/* F02 LED 所在的 GPIOB 时钟没开 */
-#define FAULT_LED_CLOCK_OFF    (FAULT_ID == 2)
+/* F02 PB1 没有配置成输出（只写了 ODR，引脚还是浮空输入）
+ * 注意：不能靠关 GPIOB 时钟造这个故障——CubeMX 生成的 I2C 初始化会为了 PB6/PB7 再打开它 */
+#define FAULT_LED_NO_INIT      (FAULT_ID == 2)
 /* F03 OLED 的 I2C 从机地址写错（0x3D 而不是 0x3C） */
 #define FAULT_OLED_ADDR         (FAULT_ID == 3 ? 0x3D : 0x3C)
 /* F04 按键引脚配成浮空输入（没上拉） */
@@ -39,5 +40,9 @@ void fault_boot_line(char *buf, unsigned len);
 
 /* 访问非法地址，进 HardFault（F06） */
 void fault_illegal_access(void);
+
+/* configASSERT 的落点（F08）：打印文件和行号再停住。
+ * 用法见 freertos_assert.h 和 firmware/README.md 第 1 节。 */
+void fault_assert(const char *file, int line);
 
 #endif /* FAULTS_H */

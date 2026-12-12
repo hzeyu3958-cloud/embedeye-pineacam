@@ -27,6 +27,9 @@ OLED_TIMEOUT = """[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200
 [dbg] oled fill ret=3
 [dbg] led=1 key=1"""
 
+# 板子先出过故障，按了复位之后恢复正常：旧日志还在缓冲里，但已经不能算了
+REBOOTED = HARDFAULT + "\n" + BOOT_OK
+
 CHECKUP_REPLY = """【结论】这块板基本正常，串口和屏幕都在工作。
 【体检结果】串口：正常，读到 6 行日志，波特率 115200；启动日志：正常，SYSCLK 72MHz，没有异常；指示灯：正常，日志里 led=1 和 led=0 在翻转，照片里外接灯是亮的；屏幕：正常，oled fill ret=0，照片里屏幕有显示
 【建议】1. 继续跑示例程序，按一下按键看日志有没有变化。2. 想确认屏幕再拍一张正对 OLED 的照片。
@@ -128,6 +131,32 @@ def test_garbled_serial_is_a_fault():
 def test_led_log_is_reported_as_evidence():
     items = _items(BOOT_OK)
     assert "led" in items["指示灯"][1]
+
+
+# ---------------------------------------------------------------- 复位之后的旧日志
+def test_hardfault_before_the_last_boot_is_ignored():
+    """旧日志里留着 HardFault，板子复位后已经正常，体检不能再报异常。"""
+    items = _items(REBOOTED, {"baud": 115200})
+    assert items["启动日志"][0] == "正常"
+    assert "HardFault" not in items["启动日志"][1]
+
+
+def test_screen_timeout_before_the_last_boot_is_ignored():
+    """上一次会话里 oled ret=3，复位后 ret=0，屏幕不能被判成异常。"""
+    items = _items(OLED_TIMEOUT + "\n" + BOOT_OK, {"baud": 9600})
+    assert items["屏幕"][0] == "待看图确认"
+
+
+def test_garbled_old_session_does_not_poison_the_serial_item():
+    """上一次会话是乱码，复位后恢复正常：串口项要按新会话判。"""
+    items = _items("\ufffd" * 80 + "\n" + BOOT_OK, {"baud": 115200})
+    assert items["串口"][0] == "正常"
+
+
+def test_without_any_boot_line_the_whole_log_is_used():
+    """目标板不打印 [boot] 时，不能把整段日志丢掉。"""
+    items = _items("[dbg] led=1 key=1\n[dbg] led=0 key=1\n[fault] HardFault", {"baud": 115200})
+    assert items["启动日志"][0] == "异常"
 
 
 # ---------------------------------------------------------------- 提示词与解析

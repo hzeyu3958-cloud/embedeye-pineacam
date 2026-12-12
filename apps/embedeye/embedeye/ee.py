@@ -20,7 +20,7 @@ from pcamp.config import load
 from pcamp.map_api import MapClient, MapError
 from pcamp.ui import ACCENT, AMBER, BG, FG, MUTED, RED, Button, Ui, rgb
 
-from . import memory, pipeline, records, serial_probe
+from . import board_reset, memory, pipeline, records, serial_probe, watch
 from .kb import KnowledgeBase
 
 log = logging.getLogger("embedeye")
@@ -29,6 +29,7 @@ HEADER_H = 38
 CHIP_H = 58
 NOTICE_H = 66
 AUTO_RETURN_S = 4.0            # 自动提问模式下，回答显示多久后回到预览
+WATCH_INTERVAL_S = 1.0         # 主动发现：预览页每隔这么久看一眼串口
 CHIPS = [
     ("接线检查", "帮我看看这个接线有没有问题"),
     ("报错分析", "这个报错是什么意思，怎么解决"),
@@ -46,6 +47,8 @@ class Job:
 
 class EmbedEyeApp:
     JOIN_TIMEOUT = 3.0            # 等待工作线程退出的上限（测试里调小）
+    RESET_WAIT_S = 4.0            # 复位后等新 [boot] 的上限
+
     def __init__(self):
         self.cfg = load()
         self.ui = Ui()
@@ -56,6 +59,9 @@ class EmbedEyeApp:
         self.data_dir = os.environ.get("PINEACAM_EE_DATA", "/maixapp/apps/embedeye/data")
         self.session = memory.Session()
         self.serial = self._start_serial()   # 目标板调试串口；关掉或打不开时为 None
+        self.reset = self._start_reset()     # 目标板 NRST 自动复位；没配引脚时不可用
+        self.watcher = watch.Watcher()       # 主动发现：预览页盯着串口自己报警
+        self.watch_at = 0.0
         self.last_result = None       # 最近一次诊断的完整结果（记录用）
         self.asr = SpeechRecognizer(auto_disable_ai_isp=bool(self.cfg.get("ee_auto_ai_isp", True)))
         self.asr.start()
@@ -130,10 +136,21 @@ class EmbedEyeApp:
             probe = serial_probe.SerialProbe(
                 device=self.cfg.get("ee_serial_device") or serial_probe.DEFAULT_DEVICE,
                 baud=int(self.cfg.get("ee_serial_baud") or serial_probe.DEFAULT_BAUD),
-                pins=[tuple(p) for p in (self.cfg.get("ee_serial_pins") or serial_probe.DEFAULT_PINS)])
+                pins=[tuple(p) for p in (self.cfg.get("ee_serial_pins") or serial_probe.DEFAULT_PINS)],
+                auto_baud=bool(self.cfg.get("ee_serial_auto_baud", True)))
             return probe.start()
         except Exception as exc:
             log.warning("串口采集没起来: %s", exc)
+            return None
+
+    def _start_reset(self):
+        """自动复位（NRST）：配置里没给引脚就是个空壳，一个 GPIO 都不碰。"""
+        try:
+            return board_reset.BoardReset(self.cfg.get("ee_reset_pin", ""),
+                                         hold_ms=int(self.cfg.get("ee_reset_hold_ms")
+                                                     or board_reset.DEFAULT_HOLD_MS))
+        except Exception as exc:
+            log.warning("自动复位没起来: %s", exc)
             return None
 
     def using_test_image(self):
@@ -262,6 +279,8 @@ class EmbedEyeApp:
                                        on_stage=lambda stage: self._set_status(job, stage),
                                        history=self.session.context(),
                                        model=self.cfg["ee_model"])
+            if result.intent == "checkup":
+                result = self._recheck_after_reset(job, result, jpeg)
             if not self.alive(job):
                 return
             if result.answer.is_empty():
@@ -289,6 +308,40 @@ class EmbedEyeApp:
         """把“正在查哪一项”显示到界面上（体检用）；这次提问作废后不再写。"""
         if self.alive(job):
             self.status = text
+
+    def _recheck_after_reset(self, job, result, jpeg):
+        """体检发现异常时，先给目标板一个复位脉冲，再体检一次。
+
+        演示里最常见的假异常：上一个用例是 HardFault，换回正常固件后没有复位，旧日志还在
+        串口缓冲里。只看最后一个 [boot] 之后的内容还不够——得先制造一个新的 [boot]。
+        复位不了（没配引脚 / GPIO 打不开 / 等不到启动日志）就把第一次的结果原样返回。
+        """
+        reset = self.reset
+        if reset is None or not reset.available or not pipeline.has_problem(result.checkup):
+            return result
+        self._set_status(job, "复位板子…")
+        before = self.serial_snapshot()
+        if not reset.pulse():
+            self.flash(reset.error or "复位没成功", AMBER, 6)
+            return result
+        booted = reset.wait_boot(self.serial_snapshot, before=before, timeout=self.RESET_WAIT_S,
+                                 should_continue=lambda: self.alive(job))
+        if not self.alive(job):
+            return result
+        if not booted:
+            self.flash("复位后没等到启动日志，结果按现有内容给", AMBER, 6)
+            log.warning("复位后没等到新的 [boot] 行")
+            return result
+        self._set_status(job, "重新体检…")
+        log.info("体检异常 → 已复位，重新体检")
+        again = pipeline.diagnose(self.client, self.kb, self.question, jpeg,
+                                  serial_text=self.serial_snapshot(),
+                                  serial_info=self._serial_info(),
+                                  on_stage=lambda stage: self._set_status(job, stage),
+                                  history=self.session.context(),
+                                  model=self.cfg["ee_model"])
+        again.reset = True
+        return again
 
     def serial_snapshot(self):
         """提问时的串口快照；没接串口或串口打不开时返回空串，不影响提问。"""
@@ -324,6 +377,25 @@ class EmbedEyeApp:
         if info.get("ok"):
             return ""
         return info.get("error") or "未读到串口：检查目标板 TX→相机 RX、两边共地"
+
+    def watch_serial(self):
+        """主动发现：不等提问，每隔一会儿看一眼串口最后一段，有异常就在预览页提示。"""
+        probe = self.serial
+        if probe is None:
+            return ""
+        now = time.monotonic()
+        if now - self.watch_at < WATCH_INTERVAL_S:
+            return ""
+        self.watch_at = now
+        try:
+            message = self.watcher.check(probe.snapshot())
+        except Exception as exc:
+            log.warning("主动发现读串口失败: %s", exc)
+            return ""
+        if message:
+            self.flash(message, AMBER, 8)
+            log.info("主动发现: %s", message)
+        return message
 
     def _save_record(self, result, jpeg, serial_text):
         """把这次提问存到 data/records/<时间戳>/；写失败只打日志，不影响回答。"""
@@ -472,9 +544,10 @@ class EmbedEyeApp:
         if a is None:                              # 笔记失败等情况下可能没有回答，不能崩
             return [("没有可显示的内容", AMBER, 0.8), ("点「提问」再问一次", MUTED, 0.8)]
         if self.intent == "checkup" and a.causes:  # 体检：四项逐条配色，异常红、正常绿、待看图确认黄
-            items = [("问：" + self.question, MUTED, 0.72),
-                     ("总体结论", AMBER, 0.72), (a.conclusion, FG, 0.9),
-                     ("体检结果", AMBER, 0.72)]
+            items = [("问：" + self.question, MUTED, 0.72)]
+            if self.last_result is not None and getattr(self.last_result, "reset", False):
+                items.append(("已自动复位目标板，下面是复位后重新体检的结果", MUTED, 0.72))
+            items += [("总体结论", AMBER, 0.72), (a.conclusion, FG, 0.9), ("体检结果", AMBER, 0.72)]
             for cause in a.causes:
                 color = RED if "异常" in cause else (ACCENT if "正常" in cause else AMBER)
                 items.append(("· " + cause, color, 0.8))
@@ -659,6 +732,7 @@ class EmbedEyeApp:
 
             if self.state == "preview":
                 self.read_frame()
+                self.watch_serial()                    # 主动发现：板子出问题时自己冒一行提示
                 if self.cam is None and not self.using_test_image():
                     time.sleep(0.5)
                     self.open_camera()                 # 摄像头掉线（读帧异常后）：自动重开

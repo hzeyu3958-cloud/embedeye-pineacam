@@ -1,10 +1,14 @@
 """T2：串口缓冲、截断、波特率自动切换，以及串口失败时提问照常。"""
+import importlib.util
+import os
 import time
 
 import pytest
 
 from embedeye import serial_probe
 from support import FakeClient, wait_until, write_jpeg
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CLEAN = b"[boot] UART1 115200 ready\r\n[dbg] RCC->APB2ENR=0x00000004\r\n[dbg] HAL_Init ok\r\n"
 GARBAGE = bytes(range(0x80, 0xff)) * 20          # 波特率不对时读到的样子
@@ -123,6 +127,103 @@ def test_text_quality():
     assert serial_probe.text_quality(GARBAGE) < 0.5
     assert serial_probe.text_quality("中文也能算可打印\r\n".encode()) == 1.0
     assert serial_probe.text_quality(b"") == 0.0
+
+
+# ---------------------------------------------------------------- 运行中重新判定
+class DelayedPort(FakePort):
+    """开机时还没打印，过一会儿才开始往外发。"""
+
+    def __init__(self, payload=b"", chunk=64, delay_s=0.0):
+        super().__init__(payload, chunk)
+        self.ready_at = time.monotonic() + delay_s
+
+    def read(self):
+        if time.monotonic() < self.ready_at:
+            return b""
+        return super().read()
+
+
+def test_garbage_after_a_silent_start_finds_the_right_baud():
+    """开机时目标板没打印，之后按 9600 发：要重新判定，不能一直收乱码。"""
+    ports = {115200: DelayedPort(GARBAGE, delay_s=0.5), 9600: FakePort(CLEAN)}
+    probe, _opened = make_probe(ports, reselect_gap_s=0.0)
+    probe.start()
+    assert wait_until(lambda: probe.info()["baud"] == 9600, 6.0), probe.info()
+    assert wait_until(lambda: "HAL_Init ok" in probe.snapshot(), 2.0)
+    assert probe.info()["switched"] is True
+    probe.stop()
+
+
+def test_garbage_without_a_better_rate_keeps_the_same_baud():
+    """都读不出文字时不要来回换速率，记一条错误继续听。"""
+    ports = {rate: FakePort(GARBAGE) for rate in serial_probe.BAUD_LADDER}
+    probe, _opened = make_probe(ports, reselect_gap_s=0.0)
+    probe.start()
+    assert wait_until(lambda: probe.info()["ok"], 3.0)
+    time.sleep(0.6)
+    assert probe.info()["baud"] == 115200
+    assert "波特率" in probe.info()["error"]
+    probe.stop()
+
+
+def test_auto_baud_off_never_switches():
+    """评测采集要关掉自动切换：F01 的乱码必须原样留下来。"""
+    ports = {115200: FakePort(GARBAGE), 9600: FakePort(CLEAN)}
+    probe, opened = make_probe(ports, auto_baud=False, reselect_gap_s=0.0)
+    probe.start()
+    assert wait_until(lambda: probe.info()["ok"], 2.0)
+    time.sleep(0.5)
+    assert probe.info()["baud"] == 115200
+    assert probe.info()["switched"] is False
+    assert set(opened) == {115200}, opened       # 一个别的速率都没试过
+    probe.stop()
+
+
+def test_app_passes_the_config_switch_to_the_probe(app, monkeypatch):
+    """配置里关掉自动切换，应用真的把开关传下去了。"""
+    seen = {}
+
+    class Probe:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def start(self):
+            return self
+
+    monkeypatch.setattr(serial_probe, "SerialProbe", Probe)
+    app.cfg["ee_serial"] = True                  # fixture 默认关掉串口，这里单独打开
+    app.cfg["ee_serial_auto_baud"] = False
+    assert app._start_serial() is not None
+    assert seen["auto_baud"] is False
+    app.cfg["ee_serial_auto_baud"] = True
+    app._start_serial()
+    assert seen["auto_baud"] is True
+
+
+# ---------------------------------------------------------------- 用例采集
+def _load_capture():
+    path = os.path.join(ROOT, "tools", "capture_serial.py")
+    spec = importlib.util.spec_from_file_location("ee_capture", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_capture_keeps_the_garbage_bytes():
+    """F01 的价值就在乱码：抓取工具不许把字节洗干净。"""
+    cap = _load_capture()
+    data = cap.capture(FakePort(GARBAGE), 0.6, interval=0.01)
+    assert data.startswith(GARBAGE[:64])
+    text = cap.as_text(data)
+    assert "\ufffd" in text
+    assert "UART" not in text
+
+
+def test_capture_reads_for_the_whole_window():
+    cap = _load_capture()
+    data = cap.capture(FakePort(CLEAN), 0.5, interval=0.01)
+    assert b"HAL_Init ok" in data
+
 
 
 def test_app_asks_with_serial(app, tmp_path):

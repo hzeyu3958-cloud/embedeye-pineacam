@@ -2,7 +2,7 @@ id: F06
 group: fault
 fault_id: 6
 title: 非法地址导致 HardFault
-question: 程序烧进去之后闪了几下灯就不动了，串口最后停在 HardFault，后面还有几行寄存器。这是哪里的问题？
+question: 程序烧进去之后灯闪了几下就停了，屏幕也停在原来的画面上，按键按下去没有任何反应。
 root_cause: 代码往 0xFFFFFFF0 写数据，Cortex-M3 上不存在这段地址，触发 HardFault。
 acceptable_points:
   - 从 CFSR/HFSR/BFAR 里读出是非法访问/精确总线错误

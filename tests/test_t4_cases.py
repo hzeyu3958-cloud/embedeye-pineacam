@@ -93,6 +93,22 @@ def test_question_does_not_leak_the_answer(cases):
             assert point not in q, "%s 的问题里带了合格要点：%s" % (name, point)
 
 
+# 问题只能写肉眼看到的现象。串口内容属于 C 组的材料，写进问题里 A 组也能答对，
+# 三组对比就没意义了。
+SERIAL_WORDS = ("HardFault", "hardfault", "task overflow", "key pressed", "断言",
+                "CFSR", "HFSR", "BFAR", "ret=", "乱码", "波特率", "key=", "led=",
+                "打印", "0x3C", "0x3D")
+
+
+def test_fault_questions_do_not_quote_the_serial_log(cases):
+    for name, case in cases.items():
+        if case["group"] != "fault":
+            continue
+        q = case["question"]
+        for word in SERIAL_WORDS:
+            assert word not in q, "%s 的问题里带了串口内容：%s" % (name, word)
+
+
 def test_paths_stay_inside_the_case_directory(cases):
     for name, case in cases.items():
         for key in ("photo", "serial"):

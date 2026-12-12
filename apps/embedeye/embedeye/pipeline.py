@@ -32,6 +32,7 @@ class Result:
     used_image: bool = False
     serial_chars: int = 0
     checkup: object = None         # 体检时是 Checkup，普通诊断时为 None
+    reset: bool = False            # 体检发现异常时自动复位过目标板
 
 
 @dataclass
@@ -74,6 +75,20 @@ def _stage(callback, text):
         callback(text)
     except Exception:
         pass
+
+
+def since_last_boot(text):
+    """只保留最后一个 [boot] 之后的行（含这一行）。
+
+    串口缓冲会一直留着旧日志：板子出过 HardFault、按复位恢复正常之后，
+    老日志还在，照着它体检就会一直报异常。没打印过 [boot] 时才用整段。
+    """
+    lines = text.splitlines()
+    start = 0
+    for index, line in enumerate(lines):
+        if "[boot]" in line:
+            start = index
+    return lines[start:]
 
 
 def _serial_item(text, info):
@@ -145,18 +160,30 @@ def checkup(serial_text, serial_info=None, on_stage=None):
     灯和屏幕的“亮不亮”只能看图，所以状态是“待看图确认”，不替照片下结论。
     """
     text = serial_text or ""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = since_last_boot(text)
+    tail = "\n".join(lines)
     _stage(on_stage, CHECKUP_STAGES[0])
-    serial = _serial_item(text, serial_info)
+    serial = _serial_item(tail, serial_info)
     _stage(on_stage, CHECKUP_STAGES[1])
-    boot = _boot_item(text, lines)
+    boot = _boot_item(tail, [line.strip() for line in lines if line.strip()])
     _stage(on_stage, CHECKUP_STAGES[2])
-    led = _led_item(text)
+    led = _led_item(tail)
     _stage(on_stage, CHECKUP_STAGES[3])
-    screen = _screen_item(text)
+    screen = _screen_item(tail)
     items = [serial, boot, led, screen]
     evidence = "\n".join("- %s：%s，%s" % (name, state, detail) for name, state, detail in items)
-    return Checkup(items=items, text=evidence, serial_chars=len(text.strip()))
+    return Checkup(items=items, text=evidence, serial_chars=len(tail.strip()))
+
+
+def has_problem(report):
+    """体检里有没有“异常”项。
+
+    只有“异常”才算：指示灯/屏幕的“待看图确认”是正常状态（本地判不了，等照片），
+    不能因为这两项去复位板子。
+    """
+    if report is None:
+        return False
+    return any(state == "异常" for _name, state, _detail in report.items)
 
 
 def diagnose(client, kb, question, jpeg=None, serial_text="", use_kb=True, history=(),

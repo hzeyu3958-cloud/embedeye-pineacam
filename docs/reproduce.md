@@ -29,18 +29,30 @@ pip install -r requirements.txt
 python -m pytest tests -q
 ```
 
-预期全部通过（当前 89 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
-所以 `apps/embedeye` 的整个流程——录音、拍照、路由、检索、请求、解析、落盘、串口——都能在电脑上跑。
+预期全部通过（当前 132 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
+所以 `apps/embedeye` 的整个流程——录音、拍照、路由、检索、请求、解析、落盘、串口、复位——
+都能在电脑上跑。**注意：这些测试都没有上真机**，`maix` 是假的。
 
 单独看某一块：
 
 ```bash
 python -m pytest tests/test_t1_pipeline.py -q     # 诊断流程（纯函数，不碰 maix）
 python -m pytest tests/test_t3_records.py -q      # 记录落盘和回放
-python -m pytest tests/test_t4_cases.py -q        # 12 个用例的完整性
+python -m pytest tests/test_t4_cases.py -q        # 12 个用例的完整性（问题里不许出现串口内容）
 python -m pytest tests/test_t7_checkup.py -q      # 整板体检：四项本地判定 + 板端展示
 python -m pytest tests/test_t7_identify.py -q     # 指着问：路由不抢已有意图、照片送到模型
+python -m pytest tests/test_t8_firmware.py -q     # 固件真编译（要 arm-none-eabi-gcc，没装就跳过）
+python -m pytest tests/test_t9_reset.py -q        # 自动复位：脉冲、等新 [boot]、复位后重查
+python -m pytest tests/test_t10_watch.py -q       # 主动发现：串口异常自己提示、不刷屏
 python tools/test_kb.py                           # 知识库检索自测
+```
+
+固件单独编一遍（不需要 STM32 HAL 包，用 `firmware/stub/` 的假头文件，按 `-Os` 核对
+F07 的栈数组有没有被优化掉）：
+
+```bash
+python tools/fw_compile_check.py                  # 0..11 每个 FAULT_ID 都编，带警告就算失败
+python tools/fw_compile_check.py --ids 0 7 --keep
 ```
 
 ### 3. 回放一条记录
@@ -78,7 +90,7 @@ answer.json    解析后的结论 / 原因 / 步骤 / 口播
 ### 1. 买齐物料、接好线
 
 - 物料：`docs/bom.md`
-- 接线：`docs/wiring.md`（串口必接，NRST 预留先不接）
+- 接线：`docs/wiring.md`（串口必接；NRST 自动复位建议一起接，见下一节）
 
 接完先烧**正常固件**（`FAULT_ID=0`）自检，三件事都满足再往下走：
 
@@ -86,12 +98,24 @@ answer.json    解析后的结论 / 原因 / 步骤 / 口播
 2. 相机能收到 `[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200`。
 3. 外接 LED 反向跟着闪，OLED 每 2 秒黑白翻转。
 
+#### 可选：接上 NRST 自动复位
+
+不接也能跑，只是每换一个用例要手按复位键。接法见 `docs/wiring.md` 第 5 节
+（相机 GPIO → NPN/光耦 → 目标板 NRST，**不要**直连），然后在配置里打开：
+
+```json
+{ "ee_reset_pin": "A23", "ee_reset_hold_ms": 150 }
+```
+
+或者用环境变量 `PINEACAM_EE_RESET_PIN=A23`。没配 `ee_reset_pin` 时这一功能完全不碰 GPIO。
+
 ### 2. 编译烧录故障固件
 
 步骤、CubeMX 配置、`FAULT_ID` 对照见 `firmware/README.md`。编译时用 `-DFAULT_ID=n` 切换：
 
 ```bash
-make CFLAGS_EXTRA="-DFAULT_ID=0"      # 正常
+python tools/fw_compile_check.py --ids 3      # 不装 HAL 也能先编一遍，确认改对了
+make CFLAGS_EXTRA="-DFAULT_ID=0"              # 正常
 st-flash write build/<工程名>.bin 0x08000000
 ```
 
@@ -112,9 +136,16 @@ st-flash write build/<工程名>.bin 0x08000000
 每个用例的流程都一样，只是 `FAULT_ID` 和接线动作不同：
 
 1. 按表格编译烧录 `FAULT_ID`。
-2. 按「额外动作」接好线，按一下复位键。
+2. 按「额外动作」接好线，按一下复位键（接了 NRST 自动复位就不用按，说“帮我检查一下这块板”时它会自己复位）。
 3. 在 EmbedEye 里对着板子按 `case.yaml` 的问题提问一次。
 4. 把记录里的 `photo.jpg` 和 `serial.txt` 拷到 `testcases/<编号>/`。
+
+采集前记得关掉串口自动切速率（`ee_serial_auto_baud: false`），否则 F01 会被悄悄修好，
+C 组拿到的就不是乱码了。串口也可以直接用固定速率抓：
+
+```bash
+python capture_serial.py --baud 115200 --seconds 8 --out serial.txt
+```
 
 | 用例 | FAULT_ID | 额外动作 |
 |---|---|---|
@@ -187,7 +218,8 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
 
 | 检查项 | 命令 | 期望 |
 |---|---|---|
-| 电脑端流程 | `python -m pytest tests -q` | 全部通过 |
+| 电脑端流程 | `python -m pytest tests -q` | 全部通过（132 条） |
+| 固件能编过 | `python tools/fw_compile_check.py` | 12 个 FAULT_ID 全编过、零警告 |
 | 知识库 | `python tools/test_kb.py` | 检索命中列表与改动前一致 |
 | 回放 | `python tools/replay.py samples/records/<目录>` | 「与 answer.json 完全一致」 |
 | 用例完整 | `python -m pytest tests/test_t4_cases.py -q` | 12 个用例齐全、问题里没有答案 |
@@ -197,9 +229,11 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
 
 ## 现在还缺的（必须人来做）
 
-1. 固件没有在真机上编译、烧录过，`firmware/README.md` 只给了步骤。
+1. 固件只用 `firmware/stub/` 的假头文件编过（12 个 `FAULT_ID`、-Os、零警告），
+   **没有接真 HAL 链接、没有烧录、没有在板子上跑过**。
 2. 12 个用例的 `photo.jpg` 和 `serial.txt` 还没有，`testcases/` 里只有 `case.yaml`。
 3. `samples/records/` 里还没有真实的回放记录。
 4. 盲评没有打分，`eval/` 里没有结果。
+5. 自动复位和主动发现都没上真机：脉冲宽度、三极管接法、`[boot]` 要等多久，都得实测再定。
 
-这四件事没做完之前，仓库里能验证的只有电脑端流程：89 条测试、知识库自测、回放逻辑。
+这五件事没做完之前，仓库里能验证的只有电脑端流程：132 条测试、固件离线编译、知识库自测、回放逻辑。

@@ -38,6 +38,19 @@ void fault_illegal_access(void)
     *bad = 0xA5A5A5A5UL;
 }
 
+void fault_assert(const char *file, int line)
+{
+    /* FreeRTOS 的 configASSERT 落点：只打文件和行号，串口上能看见“停在哪了” */
+    char buf[128];
+    snprintf(buf, sizeof buf, "[fatal] assert failed at %s:%d\r\n",
+             file ? file : "?", line);
+    uart_line(buf);
+    __disable_irq();
+    while (1) {
+        /* 停在现场，方便拍照 */
+    }
+}
+
 void HardFault_Handler(void)
 {
     char line[96];

@@ -24,7 +24,11 @@ DEFAULTS = {
     "ee_serial": True,
     "ee_serial_device": "/dev/ttyS4",
     "ee_serial_baud": 115200,
+    "ee_serial_auto_baud": True,           # 收到乱码自动试其它速率；采集用例时必须关掉
     "ee_serial_pins": [["A21", "UART4_TX"], ["A22", "UART4_RX"]],
+    # 自动复位：相机 GPIO → 三极管/光耦 → 目标板 NRST。空 = 不接，体检发现问题也不去复位
+    "ee_reset_pin": "",
+    "ee_reset_hold_ms": 150,
     "camera": [640, 480],
     "jpeg_quality": 90,
     "ae_settle_s": 1.2,        # 官方实测：前 ~1s 的帧曝光未收敛，发白
@@ -49,6 +53,11 @@ def load(path=None):
         cfg["speak"] = os.environ["PINEACAM_SPEAK"].strip().lower() in ("1", "true", "yes", "on")
     if os.environ.get("PINEACAM_EE_SERIAL") is not None:      # 调试：PINEACAM_EE_SERIAL=0 不碰串口
         cfg["ee_serial"] = os.environ["PINEACAM_EE_SERIAL"].strip().lower() in ("1", "true", "yes", "on")
+    if os.environ.get("PINEACAM_EE_SERIAL_AUTO_BAUD") is not None:   # 采 F01 时置 0，别把乱码洗掉
+        cfg["ee_serial_auto_baud"] = os.environ["PINEACAM_EE_SERIAL_AUTO_BAUD"].strip().lower() in ("1", "true", "yes", "on")
+    env_reset = os.environ.get("PINEACAM_EE_RESET_PIN")
+    if env_reset is not None:                                 # 形如 A23 或 A23=GPIOA23；空串=关闭
+        cfg["ee_reset_pin"] = env_reset.strip()
     return cfg
 
 

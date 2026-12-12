@@ -3,13 +3,13 @@ group: fault
 fault_id: 2
 title: 外接 LED 不亮，板载 LED 正常
 question: 我在 PB1 上接了一个 LED，程序里 PB1 也置高了，但是灯就是不亮。板载的那个灯倒是正常在闪。
-root_cause: MX_GPIO_Init 里漏了 __HAL_RCC_GPIOB_CLK_ENABLE()，GPIOB 时钟没开，PB1 的模式配置和输出都不生效。
+root_cause: MX_GPIO_Init 里没有把 PB1 配置成推挽输出（只写了 ODR），引脚还是复位后的浮空输入，写高电平也驱动不了外接 LED。
 acceptable_points:
-  - 把原因定位到 GPIOB 端口时钟未使能
-  - 说明时钟没开时写 ODR 不会有电平变化，现象和根本没接线一样
-  - 给出检查方法（__HAL_RCC_GPIOB_CLK_ENABLE、RCC->APB2ENR 的 IOPB 位）
-  - 说明同一端口其它引脚会一起失效，可用来对照判断
-injection: 编译时加 -DFAULT_ID=2，固件跳过 GPIOB 时钟使能。
+  - 把原因定位到 PB1 没有配置成输出（模式/方向不对）
+  - 说明写 ODR 只改输出寄存器，引脚没设成输出时不会有电平变化
+  - 给出检查方法（CubeMX 里 PB1 有没有设成 GPIO_Output、HAL_GPIO_Init 有没有包含 PB1、看 GPIOB->CRL 的 MODE 位）
+  - 说明板载 PC13 还在正常闪，可以先排除时钟和程序整体没跑
+injection: 编译时加 -DFAULT_ID=2，固件跳过 PB1 的 HAL_GPIO_Init。注意不能靠关 GPIOB 时钟造这个故障：CubeMX 生成的 I2C 初始化会为了 PB6/PB7 再打开 GPIOB 时钟。
 wiring: PB1 经 1k 限流电阻接 LED 到 GND；PC13 板载 LED 不动。
 serial_expected: 弱
 photo: photo.jpg
