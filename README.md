@@ -1,5 +1,9 @@
 # 松果CAM 上的两个应用
 
+
+<img width="1440" height="797" alt="06fc0204f1ee3b03eeb45ec9231489e5" src="https://github.com/user-attachments/assets/ddd72def-0bb5-4d7c-9524-f50b4f535d73" />
+
+
 运行在松果CAM（Sipeed MaixCAM2，MaixPy 4.12.6）。大模型全部走 MAP 平台（`api.modelbest.cn`），板上负责采集、界面、离线语音识别和播放。
 
 | 应用 | 目录 | 一句话 |
