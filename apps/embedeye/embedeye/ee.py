@@ -38,6 +38,15 @@ CHIPS = [
 ]
 
 
+def checkup_color(text):
+    """体检项的配色：说“异常”红、说“正常”绿，其余（不确定/待看图确认/未启用）黄。"""
+    if "异常" in text:
+        return RED
+    if "正常" in text:
+        return ACCENT
+    return AMBER
+
+
 class Job:
     """一次工作线程的执行凭据。取消后，旧线程不许再写任何界面状态。"""
 
@@ -48,6 +57,7 @@ class Job:
 class EmbedEyeApp:
     JOIN_TIMEOUT = 3.0            # 等待工作线程退出的上限（测试里调小）
     RESET_WAIT_S = 4.0            # 复位后等新 [boot] 的上限
+    RECHECK_DELAY_S = 5.0         # 见到 [boot] 后再等多久才复查（F06 要 3 秒才进 HardFault）
 
     def __init__(self):
         self.cfg = load()
@@ -82,6 +92,8 @@ class EmbedEyeApp:
         self.busy = False
         self.sink = None
         self.sink_lock = threading.Lock()
+        self.announcing = False       # 主动发现正在念提示；同一时间只念一句
+        self.announce_thread = None
         self.done_at = 0.0
 
         self.question = ""
@@ -314,7 +326,13 @@ class EmbedEyeApp:
 
         演示里最常见的假异常：上一个用例是 HardFault，换回正常固件后没有复位，旧日志还在
         串口缓冲里。只看最后一个 [boot] 之后的内容还不够——得先制造一个新的 [boot]。
-        复位不了（没配引脚 / GPIO 打不开 / 等不到启动日志）就把第一次的结果原样返回。
+
+        复位成功不等于已经恢复正常：F06 要跑 3 秒才进 HardFault，马上复查会把坏的看成好的，
+        所以见到 [boot] 之后还要再等几秒（ee_reset_recheck_s，默认 5 秒）。等完重新拍一张
+        照片——灯亮不亮、屏幕有没有显示看的是画面，复位前的旧照片不能用。
+
+        复位不了（没配引脚 / GPIO 打不开 / 等不到启动日志）就把第一次的结果原样返回；
+        复位后的新结果放在 again，第一次的留在 again.previous，两次都不丢。
         """
         reset = self.reset
         if reset is None or not reset.available or not pipeline.has_problem(result.checkup):
@@ -332,16 +350,72 @@ class EmbedEyeApp:
             self.flash("复位后没等到启动日志，结果按现有内容给", AMBER, 6)
             log.warning("复位后没等到新的 [boot] 行")
             return result
+        delay = self._recheck_delay()
+        self._set_status(job, "等板子跑 %.0f 秒…" % delay)
+        if not self._wait(job, delay):                 # 这期间 F06 才进 HardFault
+            return result
+        photo = self.repicture()
+        if photo is None:
+            self.flash("复查没拍到新照片：灯和屏幕这两项先别当真", AMBER, 6)
         self._set_status(job, "重新体检…")
-        log.info("体检异常 → 已复位，重新体检")
-        again = pipeline.diagnose(self.client, self.kb, self.question, jpeg,
+        log.info("体检异常 → 已复位，等 %.1f 秒后重新体检", delay)
+        again = pipeline.diagnose(self.client, self.kb, self.question, photo,
                                   serial_text=self.serial_snapshot(),
                                   serial_info=self._serial_info(),
                                   on_stage=lambda stage: self._set_status(job, stage),
                                   history=self.session.context(),
                                   model=self.cfg["ee_model"])
         again.reset = True
+        again.previous = result                        # 第一次的异常留在页面上，不被覆盖
+        again.sent_jpeg = photo                        # 记录里存复查真正发出去的那张
+        again.sent_serial = self.serial_snapshot()
         return again
+
+    def _recheck_delay(self):
+        """见到 [boot] 之后等多久才复查。"""
+        try:
+            value = float(self.cfg.get("ee_reset_recheck_s", self.RECHECK_DELAY_S))
+        except (TypeError, ValueError):
+            value = self.RECHECK_DELAY_S
+        return max(0.0, value)
+
+    def _wait(self, job, seconds):
+        """分小段等，提问被取消时立刻返回 False。"""
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            if not self.alive(job):
+                return False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(0.2, left))
+
+    def repicture(self):
+        """重新拍一张；拍不到返回 None。
+
+        宁可让这次复查不判灯和屏幕，也不拿复位前的旧照片充数——那等于用旧画面给新状态作证。
+        """
+        try:
+            if self.using_test_image():
+                with open(self.auto_image, "rb") as f:
+                    return f.read()
+            if not self.open_camera():
+                return None
+            try:
+                self.read_frame()
+                img = self.last_img
+                if img is None:
+                    return None
+                try:
+                    self.photo = img.copy()            # 回答页缩略图也换成复位后的
+                except Exception:
+                    self.photo = None
+                return img.to_jpeg(int(self.cfg["jpeg_quality"])).to_bytes()
+            finally:
+                self.close_camera()
+        except Exception as exc:
+            log.warning("复查拍照失败: %s", exc)
+            return None
 
     def serial_snapshot(self):
         """提问时的串口快照；没接串口或串口打不开时返回空串，不影响提问。"""
@@ -394,6 +468,7 @@ class EmbedEyeApp:
             return ""
         if message:
             self.flash(message, AMBER, 8)
+            self.announce(message)             # 光弹一行字看不出“它主动提醒你”，得念出来
             log.info("主动发现: %s", message)
         return message
 
@@ -402,14 +477,35 @@ class EmbedEyeApp:
         try:
             info = self._serial_info() or {}
             directory = records.new_dir(self.data_dir, tag="board")
-            records.save(directory, self.question, result, jpeg=jpeg, serial_text=serial_text,
+            records.save(directory, self.question, result,
+                         jpeg=getattr(result, "sent_jpeg", None) or jpeg,
+                         serial_text=getattr(result, "sent_serial", "") or serial_text,
                          use_kb=result.intent != "checkup", baud=info.get("baud"),
                          baud_switched=info.get("switched", False),
-                         serial_ok=info.get("ok", True))
+                         serial_ok=info.get("ok", True),
+                         extra=self._checkup_extra(result))
         except Exception as exc:
             log.warning("记录保存失败: %s", exc)
 
+    def _checkup_extra(self, result):
+        """体检记录里把复位前后两次结果都写上：只留复位后的，F08 这种按键才触发的故障就没了。"""
+        if result.intent != "checkup" or result.checkup is None:
+            return None
+
+        def rows(checkup):
+            if checkup is None:
+                return []
+            return [{"name": n, "state": s, "detail": d} for n, s, d in getattr(checkup, "items", [])]
+
+        return {"checkup_reset": bool(getattr(result, "reset", False)),
+                "checkup_before": rows(getattr(getattr(result, "previous", None), "checkup", None)),
+                "checkup_after": rows(result.checkup)}
+
     def _speak(self, job, text):
+        self._stream_tts(text, lambda: self.alive(job))
+
+    def _stream_tts(self, text, ok):
+        """把一段话念出来；ok() 返回 False 就停下（这次提问已作废 / 要开始新的播报）。"""
         for attempt in range(2):                     # TTS 偶发 400，重试一次
             parser = WavStreamParser()
             sink = AplaySink(volume=int(self.cfg["volume"]))
@@ -417,15 +513,15 @@ class EmbedEyeApp:
                 self.sink = sink
             try:
                 for chunk in self.client.tts_wav_stream(text, self.cfg["tts_model"], self.cfg["tts_voice"]):
-                    if not self.alive(job):
+                    if not ok():
                         return
                     pcm = parser.feed(chunk)
                     if pcm:
                         sink.write(pcm, parser.rate)
                 tail = parser.flush()
-                if tail and self.alive(job):
+                if tail and ok():
                     sink.write(tail, parser.rate)
-                if self.alive(job) and sink.playing():
+                if ok() and sink.playing():
                     sink.close()                     # 等 aplay 把尾巴放完；被 stop() 时这里会被打断
                 return
             except MapError as exc:
@@ -438,6 +534,29 @@ class EmbedEyeApp:
                 with self.sink_lock:
                     if self.sink is sink:
                         self.sink = None
+
+    def announce(self, text):
+        """主动发现的语音提示：后台念一句，不改界面状态；正在提问/回答/播报时不插嘴。
+
+        只在预览页弹一行字，演示里看不出“它主动提醒你”，所以这段要出声。
+        """
+        if not text or not self.cfg.get("speak", True):
+            return False
+        if self.busy or self.state == "listen" or self.announcing:
+            return False
+        self.announcing = True
+        thread = threading.Thread(target=self._announce, args=(text,), name="ee-announce", daemon=True)
+        self.announce_thread = thread
+        thread.start()
+        return True
+
+    def _announce(self, text):
+        try:
+            self._stream_tts(text, lambda: not self.busy and self.state != "listen")
+        except Exception as exc:
+            log.warning("主动播报失败: %s", exc)
+        finally:
+            self.announcing = False
 
     def _make_notes(self, job):
         try:
@@ -545,12 +664,20 @@ class EmbedEyeApp:
             return [("没有可显示的内容", AMBER, 0.8), ("点「提问」再问一次", MUTED, 0.8)]
         if self.intent == "checkup" and a.causes:  # 体检：四项逐条配色，异常红、正常绿、待看图确认黄
             items = [("问：" + self.question, MUTED, 0.72)]
+            before = None
             if self.last_result is not None and getattr(self.last_result, "reset", False):
-                items.append(("已自动复位目标板，下面是复位后重新体检的结果", MUTED, 0.72))
-            items += [("总体结论", AMBER, 0.72), (a.conclusion, FG, 0.9), ("体检结果", AMBER, 0.72)]
+                items.append(("已自动复位目标板，下面是复位前后两次体检", MUTED, 0.72))
+                before = getattr(getattr(self.last_result, "previous", None), "checkup", None)
+            items += [("总体结论", AMBER, 0.72), (a.conclusion, FG, 0.9)]
+            if before is not None:                 # 复位会抹掉现场：第一次查到的异常也得留着
+                items.append(("复位前（报了问题的那次）", AMBER, 0.72))
+                for name, state, _detail in getattr(before, "items", []):
+                    items.append(("· %s：%s" % (name, state), checkup_color(state), 0.8))
+                items.append(("复位后（现在）", AMBER, 0.72))
+            else:
+                items.append(("体检结果", AMBER, 0.72))
             for cause in a.causes:
-                color = RED if "异常" in cause else (ACCENT if "正常" in cause else AMBER)
-                items.append(("· " + cause, color, 0.8))
+                items.append(("· " + cause, checkup_color(cause), 0.8))
             if a.steps:
                 items += [("建议", AMBER, 0.72)] + [(f"{i}. {s}", FG, 0.82) for i, s in enumerate(a.steps, 1)]
             return items

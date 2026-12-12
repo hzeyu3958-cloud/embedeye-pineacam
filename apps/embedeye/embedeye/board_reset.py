@@ -1,10 +1,18 @@
-"""自动复位：给目标板一个 NRST 低电平脉冲，让它重新打印 [boot]。
+"""自动复位：让目标板重新打印 [boot]，好确认“现在这一轮”到底好不好。
 
 为什么需要：串口缓冲会一直留着旧日志。上一个用例是 HardFault，换回正常固件后如果不复位，
 `[boot]` 还是旧的、HardFault 还在缓冲里，体检就没法确定“现在到底好不好”。先复位、等新的
 `[boot]` 出来，再体检，看到的才是当前这一轮。
 
-硬件接法（docs/wiring.md 第 5 节）：相机 GPIO → NPN 三极管/光耦 → 目标板 NRST（低电平复位）。
+电平约定（和 docs/wiring.md 第 5 节的三极管接法一致）：
+
+    平时 GPIO 输出**低**：NPN 截止，目标板 NRST 由它自己的上拉电阻保持高，板子正常运行；
+    复位时输出**高** 150ms：NPN 导通，把 NRST 拉到地，板子复位；然后回到低，板子开始跑。
+
+注意这是反相的：基极高 → 集电极低 → NRST 被拉低。所以平时绝不能是高电平，否则三极管一直
+导通，目标板会被一直按在复位里。基极还要加 10k 下拉到 GND，避免板子刚上电、GPIO 还没配好
+（高阻）时基极浮空被干扰点亮。
+
 **不要**把 3.3V 逻辑线长期怼在 NRST 上，中间必须有三极管或光耦。
 
 默认关闭：配置里 `ee_reset_pin` 为空时 available 为 False，一个 GPIO 都不碰。
@@ -14,7 +22,9 @@ import time
 
 log = logging.getLogger("embedeye")
 
-DEFAULT_HOLD_MS = 150          # 拉低多久；NRST 只要几微秒就够，留够余量给三极管
+IDLE_LEVEL = 0                 # 平时：三极管截止，板子正常跑
+RESET_LEVEL = 1                # 复位：三极管导通，NRST 被拉低
+DEFAULT_HOLD_MS = 150          # 给高多久；NRST 只要几微秒就够，留够余量给三极管
 DEFAULT_SETTLE_S = 0.25        # 松开之后先等一下，板子才刚开始跑
 DEFAULT_BOOT_WAIT_S = 4.0      # 等新 [boot] 的上限
 BOOT_MARK = "[boot]"
@@ -85,22 +95,22 @@ class BoardReset:
             gpio, pinmap = self._modules()
             pinmap.set_pin_function(self.pin, self.gpio_name)
             self._device = gpio.GPIO(self.gpio_name, gpio.Mode.OUT)
-            self._device.value(1)                  # 平时保持高电平：不复位
+            self._device.value(IDLE_LEVEL)         # 平时低电平：三极管截止，不复位
         return self._device
 
     def pulse(self):
-        """拉低 hold_s、松开、等 settle_s；成功返回 True。"""
+        """给高 hold_s 再回到低、等 settle_s；成功返回 True。"""
         if not self.available:
             return False
         try:
             device = self._pin()
-            device.value(0)                        # 低电平：复位
+            device.value(RESET_LEVEL)              # 高电平：三极管导通，NRST 被拉低
             self.sleep(self.hold_s)
-            device.value(1)                        # 松开，板子开始跑
+            device.value(IDLE_LEVEL)               # 回到低，板子开始跑
             self.sleep(self.settle_s)
             self.count += 1
             self.error = ""
-            log.info("已复位目标板（%s 低电平 %dms）", self.pin, int(self.hold_s * 1000))
+            log.info("已复位目标板（%s 给高 %dms）", self.pin, int(self.hold_s * 1000))
             return True
         except Exception as exc:
             self.error = "复位失败：%s" % (str(exc)[:80] or type(exc).__name__)

@@ -29,7 +29,7 @@ pip install -r requirements.txt
 python -m pytest tests -q
 ```
 
-预期全部通过（当前 132 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
+预期全部通过（当前 142 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
 所以 `apps/embedeye` 的整个流程——录音、拍照、路由、检索、请求、解析、落盘、串口、复位——
 都能在电脑上跑。**注意：这些测试都没有上真机**，`maix` 是假的。
 
@@ -42,8 +42,8 @@ python -m pytest tests/test_t4_cases.py -q        # 12 个用例的完整性（�
 python -m pytest tests/test_t7_checkup.py -q      # 整板体检：四项本地判定 + 板端展示
 python -m pytest tests/test_t7_identify.py -q     # 指着问：路由不抢已有意图、照片送到模型
 python -m pytest tests/test_t8_firmware.py -q     # 固件真编译（要 arm-none-eabi-gcc，没装就跳过）
-python -m pytest tests/test_t9_reset.py -q        # 自动复位：脉冲、等新 [boot]、复位后重查
-python -m pytest tests/test_t10_watch.py -q       # 主动发现：串口异常自己提示、不刷屏
+python -m pytest tests/test_t9_reset.py -q        # 自动复位：电平极性、等新 [boot]、等 5 秒、重拍、两次结果
+python -m pytest tests/test_t10_watch.py -q       # 主动发现：串口异常自己提示并念出来、不刷屏
 python tools/test_kb.py                           # 知识库检索自测
 ```
 
@@ -101,13 +101,24 @@ answer.json    解析后的结论 / 原因 / 步骤 / 口播
 #### 可选：接上 NRST 自动复位
 
 不接也能跑，只是每换一个用例要手按复位键。接法见 `docs/wiring.md` 第 5 节
-（相机 GPIO → NPN/光耦 → 目标板 NRST，**不要**直连），然后在配置里打开：
+（相机 GPIO → NPN 三极管 → 目标板 NRST，**不要**直连；GPIO **平时输出低**、
+复位时才给高，基极 10k 下拉到地），然后在配置里打开：
 
 ```json
-{ "ee_reset_pin": "A23", "ee_reset_hold_ms": 150 }
+{ "ee_reset_pin": "A23", "ee_reset_hold_ms": 150, "ee_reset_recheck_s": 5.0 }
 ```
 
-或者用环境变量 `PINEACAM_EE_RESET_PIN=A23`。没配 `ee_reset_pin` 时这一功能完全不碰 GPIO。
+或者用环境变量 `PINEACAM_EE_RESET_PIN=A23`（`PINEACAM_EE_RESET_RECHECK_S` 只为自测调小）。
+没配 `ee_reset_pin` 时这一功能完全不碰 GPIO。
+
+复位之后不是马上复查：
+
+- 先等串口里出现**新的** `[boot]`（上限 4 秒）；
+- 再等 `ee_reset_recheck_s`（默认 5 秒）——F06 要跑 3 秒才进 HardFault，松手就查会把坏的看成好的；
+- 重新拍一张照片再查，灯亮不亮、屏幕有没有显示看的是这一张（拍不到就不判这两项，不拿旧图充数）；
+- 两次结果都留着：页面上先列「复位前」，再列「复位后」；记录的 `meta.json` 里
+  `checkup_before` / `checkup_after` 各一份。F08 这种按键才触发的故障，复位后就正常了，
+  但第一次查到的异常不会被抹掉。
 
 ### 2. 编译烧录故障固件
 
@@ -218,7 +229,7 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
 
 | 检查项 | 命令 | 期望 |
 |---|---|---|
-| 电脑端流程 | `python -m pytest tests -q` | 全部通过（132 条） |
+| 电脑端流程 | `python -m pytest tests -q` | 全部通过（142 条） |
 | 固件能编过 | `python tools/fw_compile_check.py` | 12 个 FAULT_ID 全编过、零警告 |
 | 知识库 | `python tools/test_kb.py` | 检索命中列表与改动前一致 |
 | 回放 | `python tools/replay.py samples/records/<目录>` | 「与 answer.json 完全一致」 |
@@ -234,6 +245,8 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
 2. 12 个用例的 `photo.jpg` 和 `serial.txt` 还没有，`testcases/` 里只有 `case.yaml`。
 3. `samples/records/` 里还没有真实的回放记录。
 4. 盲评没有打分，`eval/` 里没有结果。
-5. 自动复位和主动发现都没上真机：脉冲宽度、三极管接法、`[boot]` 要等多久，都得实测再定。
+5. 自动复位和主动发现都没上真机：三极管接法（平时低、复位给高）、脉冲宽度、`[boot]` 后等 5 秒够不够、
+   复查时重拍的照片拍得清不清楚、主动播报会不会被环境噪音盖住，都得实测再定。
 
-这五件事没做完之前，仓库里能验证的只有电脑端流程：132 条测试、固件离线编译、知识库自测、回放逻辑。
+这五件事没做完之前，仓库里能验证的只有电脑端流程：142 条测试、固件离线编译、知识库自测、回放逻辑。
+上真机先确认三件事：串口能读到数据、复位能让板子重启、体检结果和实物对得上。三件都通了再拍视频。

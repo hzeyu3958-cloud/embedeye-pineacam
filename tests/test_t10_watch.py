@@ -8,6 +8,7 @@
 import pytest
 
 from embedeye import watch
+from support import wait_until
 
 BOOT_OK = """[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200
 [dbg] oled init ret=0
@@ -139,3 +140,69 @@ def test_board_that_was_just_reset_is_quiet(app):
     app.watch_at = 0.0
 
     assert app.watch_serial() == ""
+
+
+# ---------------------------------------------------------------- 主动开口
+class FakeSink:
+    """替身 aplay：只记写了多少字节。"""
+
+    def __init__(self, volume=80):
+        self.volume = volume
+        self.written = 0
+
+    def write(self, pcm, rate):
+        self.written += len(pcm)
+
+    def playing(self):
+        return False
+
+    def close(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class SpeakingClient:
+    key = "test-key"
+
+    def __init__(self):
+        self.spoken = []
+
+    def tts_wav_stream(self, text, *args, **kwargs):
+        self.spoken.append(text)
+        return iter([b"\x00" * 400])
+
+
+def test_watch_announces_out_loud(app, monkeypatch):
+    """分镜里“它突然提醒你”要出声：只在预览页弹一行字，镜头里看不出它主动。"""
+    import embedeye.ee as ee
+
+    monkeypatch.setattr(ee, "AplaySink", FakeSink)
+    app.cfg["speak"] = True
+    app.cfg["ee_serial"] = True
+    app.client = SpeakingClient()
+    app.serial = FakeSerial(HARDFAULT)
+    app.watch_at = 0.0
+
+    assert app.watch_serial() != ""
+    assert wait_until(lambda: app.client.spoken, 3.0), "发现异常后应该开口念一句"
+    assert "HardFault" in app.client.spoken[0]
+    assert wait_until(lambda: not app.announcing, 3.0)
+
+
+def test_announce_does_nothing_when_speech_is_off(app):
+    app.cfg["speak"] = False
+    assert app.announce("串口里出现 HardFault") is False
+
+
+def test_announce_does_not_talk_over_the_user(app):
+    app.cfg["speak"] = True
+    app.state = "listen"
+    assert app.announce("串口里出现 HardFault") is False
+    app.state = "preview"
+    app.busy = True
+    assert app.announce("串口里出现 HardFault") is False
+    app.busy = False
+    app.announcing = True
+    assert app.announce("串口里出现 HardFault") is False, "同一时间只念一句"

@@ -33,6 +33,9 @@ class Result:
     serial_chars: int = 0
     checkup: object = None         # 体检时是 Checkup，普通诊断时为 None
     reset: bool = False            # 体检发现异常时自动复位过目标板
+    previous: object = None        # 复位前第一次体检的完整结果；复位后也不能丢
+    sent_jpeg: object = None       # 复位后复查实际发出去的照片（记录用，和第一次不同）
+    sent_serial: str = ""          # 复位后复查实际发出去的串口内容（记录用）
 
 
 @dataclass

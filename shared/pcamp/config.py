@@ -26,9 +26,10 @@ DEFAULTS = {
     "ee_serial_baud": 115200,
     "ee_serial_auto_baud": True,           # 收到乱码自动试其它速率；采集用例时必须关掉
     "ee_serial_pins": [["A21", "UART4_TX"], ["A22", "UART4_RX"]],
-    # 自动复位：相机 GPIO → 三极管/光耦 → 目标板 NRST。空 = 不接，体检发现问题也不去复位
+    # 自动复位：相机 GPIO（平时低、复位时给高）→ 三极管 → 目标板 NRST。空 = 不接，体检发现问题也不去复位
     "ee_reset_pin": "",
     "ee_reset_hold_ms": 150,
+    "ee_reset_recheck_s": 5.0,             # 见到 [boot] 后再等这么久才复查；F06 要 3 秒才进 HardFault
     "camera": [640, 480],
     "jpeg_quality": 90,
     "ae_settle_s": 1.2,        # 官方实测：前 ~1s 的帧曝光未收敛，发白
@@ -58,6 +59,11 @@ def load(path=None):
     env_reset = os.environ.get("PINEACAM_EE_RESET_PIN")
     if env_reset is not None:                                 # 形如 A23 或 A23=GPIOA23；空串=关闭
         cfg["ee_reset_pin"] = env_reset.strip()
+    if os.environ.get("PINEACAM_EE_RESET_RECHECK_S") is not None:   # 调小它只为自测，别在演示里改
+        try:
+            cfg["ee_reset_recheck_s"] = float(os.environ["PINEACAM_EE_RESET_RECHECK_S"])
+        except ValueError:
+            pass
     return cfg
 
 
