@@ -35,6 +35,29 @@ OpenBMB 黑客松作品，运行在松果CAM（Sipeed MaixCAM2，MaixPy 4.12.6�
 - 不单独调 OCR——强版视觉模型自己就能读出屏幕上的报错文字，省掉一次 2 秒的调用。
 - 语音识别用板上的 SenseVoice 而不是云端——离线可用、不涉及回声问题；代价是需要关闭 AI-ISP（应用会自动关，弱光画质略降）。
 
+## 可复现评测
+
+要回答的是“知识库和串口各带来多少提升”。做法是同一批故障分别用三组输入问：
+
+- **A** 只拍照
+- **B** 拍照 + 知识库
+- **C** 拍照 + 知识库 + 串口日志
+
+- `testcases/`：12 个固定用例（F01–F10、N01/N02），每个含固定问题、参考根因、合格要点、注入方法
+- `firmware/`：STM32F103C8T6 故障注入固件，`-DFAULT_ID=n` 与用例编号一一对应
+- `tools/replay.py`：回放一条提问记录，没板子也能看到同一次诊断的输入和输出
+- `tools/eval.py`：跑三组对比、生成断点续跑的调用记录、打乱顺序的盲评表和过程报告
+- `docs/`：`wiring.md` 接线（预留 NRST）、`bom.md` 物料、`reproduce.md` 两条复现路线
+
+一条命令跑完（需要先采集照片和串口）：
+
+```bash
+python tools/eval.py run
+```
+
+三组走的是同一个 `pipeline.diagnose`，和板子上是同一条路径，没有为评测另写提示词。
+质量分只能人打，`report.md` 里不含评分。
+
 ## 目录
 
 ```
@@ -46,6 +69,9 @@ apps/
     embedeye/kb.py       知识库检索
     embedeye/answer.py   提示词与答案解析
     embedeye/memory.py   会话记忆与笔记
+    embedeye/pipeline.py 诊断流程（纯函数，不 import maix，板端/回放/评测共用）
+    embedeye/records.py  提问记录（六件套）与提交号
+    embedeye/serial_probe.py 目标板串口后台采集（含波特率自动切换）
     kb/*.md              知识库（8 个文件 96 条）+ SOURCES.md
   pineacam_eye/        松果之眼（部署到 /maixapp/apps/pineacam_eye）
 shared/pcamp/          两个应用共用的模块（部署时拷进各自目录）
@@ -60,10 +86,18 @@ tools/
   usbbridge.py         USB 网桥：板子借用电脑网络（无需 Wi-Fi、无需管理员权限）
   hwtest.py            板端硬件自检
   test_kb.py           知识库/路由/解析的本地自测
+  replay.py            回放一条提问记录（--offline 校验 / --live 重跑）
+  eval.py              A/B/C 三组对比评测、盲评表、报告
   probe_*.py           模型能力探测脚本（意图分类、视觉与 OCR）
 pineacam-docs/         官方开发文档
 _ref/                  参考资料（MaixPy 官方示例、官方预装应用源码，只读）
 testdata/              测试图片（带编译报错的代码截图）
+testcases/             12 个故障用例：case.yaml + 待采集的照片/串口
+firmware/              STM32F103C8T6 故障注入固件（CubeMX + HAL）
+docs/                  接线、物料、复现步骤
+eval/                  tools/eval.py 的输出目录
+samples/               示例记录（待采集，供没板子的人回放）
+tests/                 电脑端测试（tests/fake_maix 是板子外设的桩）
 ```
 
 ## 首次使用
@@ -125,3 +159,5 @@ python tools/board.py run --app embedeye --speak 0                # 只出字不
 - 界面效果无法远程截图验证（这块板的显示不走 `/dev/fb0`），以真机目测为准。
 - 识别准确率依赖 SenseVoice 对中英混说的处理，专业术语（如 `HAL_GPIO_TogglePin`）可能识别不准；说不上来时用快捷按钮。
 - 知识库是人工整理的 96 条，覆盖不到的问题由模型自身知识回答。
+- 故障注入固件只写好源码和步骤，还没在真机上编译烧录过；12 个用例的照片和串口也要人工采集，
+  最近一次可跑通的只有电脑端流程（`python -m pytest tests -q`）。缺口清单位于 `docs/reproduce.md` 末尾。

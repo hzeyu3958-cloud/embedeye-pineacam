@@ -1,0 +1,203 @@
+# 复现
+
+两条路，按手头有没有板子选。
+
+- **没有板子**：在电脑上跑测试、回放别人录好的诊断记录。
+- **有板子**：接线、烧故障固件、采集 12 组照片和串口、跑三组对比。
+
+下面所有命令都在仓库根目录执行。仓库是 `https://github.com/hzeyu3958-cloud/embedeye-pineacam`。
+
+---
+
+## 路线一：没有板子（电脑上回放）
+
+### 1. 装环境
+
+Python 3.10 以上（Windows / macOS / Linux 都行）：
+
+```bash
+pip install -r requirements.txt
+```
+
+板子上的 `maix`、`numpy`、`aplay` 由系统镜像提供，电脑端不需要。
+
+### 2. 先跑测试
+
+不需要板子、不需要 API Key、不联网：
+
+```bash
+python -m pytest tests -q
+```
+
+预期全部通过（当前 69 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
+所以 `apps/embedeye` 的整个流程——录音、拍照、路由、检索、请求、解析、落盘、串口——都能在电脑上跑。
+
+单独看某一块：
+
+```bash
+python -m pytest tests/test_t1_pipeline.py -q     # 诊断流程（纯函数，不碰 maix）
+python -m pytest tests/test_t3_records.py -q      # 记录落盘和回放
+python -m pytest tests/test_t4_cases.py -q        # 12 个用例的完整性
+python tools/test_kb.py                           # 知识库检索自测
+```
+
+### 3. 回放一条记录
+
+```bash
+python tools/replay.py samples/records/<目录名>
+```
+
+- 默认 `--offline`：重新解析记录里的 `response.txt`，和 `answer.json` 逐字段比对，
+  一致就打印「与 answer.json 完全一致」，不一致打印差在哪个字段并以退出码 1 结束。
+- `--live`：用记录里的原照片和串口重新请求模型，需要 Key，结果另存到
+  `<记录目录>/replay-<时间戳>/`，**不覆盖**原记录。
+
+一条记录是六个文件：
+
+```
+meta.json      问题、意图、模型名、波特率、耗时、提交号
+photo.jpg      当时发给模型的原图
+serial.txt     当时的串口快照（可能为空）
+messages.json  实际发出去的消息和命中的知识库条目
+response.txt   模型原始回复
+answer.json    解析后的结论 / 原因 / 步骤 / 口播
+```
+
+### 4. 示例记录从哪来
+
+`samples/records/` 里要放至少一条**真实**记录。仓库现在还没有，因为记录必须来自真实的模型调用，
+本仓库不提交编造的对话（合成数据只会标 `synthetic: true` 并排除在评测之外）。
+采集方法就是路线二的第 5 步：在板子上问一次，把记录目录整个拷过来。
+
+---
+
+## 路线二：有板子
+
+### 1. 买齐物料、接好线
+
+- 物料：`docs/bom.md`
+- 接线：`docs/wiring.md`（串口必接，NRST 预留先不接）
+
+接完先烧**正常固件**（`FAULT_ID=0`）自检，三件事都满足再往下走：
+
+1. 板载 PC13 每 500ms 闪一次。
+2. 相机能收到 `[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200`。
+3. 外接 LED 反向跟着闪，OLED 每 2 秒黑白翻转。
+
+### 2. 编译烧录故障固件
+
+步骤、CubeMX 配置、`FAULT_ID` 对照见 `firmware/README.md`。编译时用 `-DFAULT_ID=n` 切换：
+
+```bash
+make CFLAGS_EXTRA="-DFAULT_ID=0"      # 正常
+st-flash write build/<工程名>.bin 0x08000000
+```
+
+### 3. 部署 EmbedEye
+
+首次使用（免密、借网络、写 Key、部署）见根目录 `README.md` 的「首次使用」。
+这一轮只需要确认部署后首页能进 EmbedEye。
+
+### 4. 确认串口
+
+相机端默认 `/dev/ttyS4`、115200，引脚 `A21/A22`。板子打 9600 时相机会自动往上试，
+实际速率记在记录的 `meta.json`（`serial_baud`、`serial_baud_switched`）。
+
+想手工确认：在板子上跑一次 EmbedEye，界面顶部出现串口提示条就说明读到了。
+
+### 5. 采集 12 组数据
+
+每个用例的流程都一样，只是 `FAULT_ID` 和接线动作不同：
+
+1. 按表格编译烧录 `FAULT_ID`。
+2. 按「额外动作」接好线，按一下复位键。
+3. 在 EmbedEye 里对着板子按 `case.yaml` 的问题提问一次。
+4. 把记录里的 `photo.jpg` 和 `serial.txt` 拷到 `testcases/<编号>/`。
+
+| 用例 | FAULT_ID | 额外动作 |
+|---|---|---|
+| F01 | 1 | 无（固件把串口改成 9600） |
+| F02 | 2 | PB1 接 LED + 1k |
+| F03 | 3 | 接 OLED（模块地址 0x3D） |
+| F04 | 4 | PB0 接按键到 GND |
+| F05 | 5 | PB0 接按键到 GND |
+| F06 | 6 | 无（上电 3 秒后进 HardFault） |
+| F07 | 7 | 无（需开启 FreeRTOS） |
+| F08 | 8 | 接按键；需开启 FreeRTOS |
+| F09 | 9 | **拔掉 OLED 的 GND** |
+| F10 | 10 | **把外接 LED 正负极对调** |
+| N01 | 0 | 正常接线 |
+| N02 | 0 | 正常接线 |
+
+板子上的记录在 `/maixapp/apps/embedeye/data/records/<时间戳>_board/`，拷法：
+
+```bash
+ssh root@10.113.34.1 "ls -t /maixapp/apps/embedeye/data/records | head -5"
+scp root@10.113.34.1:/maixapp/apps/embedeye/data/records/<时间戳>_board/photo.jpg  testcases/F01/photo.jpg
+scp root@10.113.34.1:/maixapp/apps/embedeye/data/records/<时间戳>_board/serial.txt testcases/F01/serial.txt
+```
+
+拷完立刻检查这四条，不合格就重采：
+
+- [ ] `photo.jpg` 里没有 `FAULT_ID`、用例编号、目录名、人脸。
+- [ ] 照片拍到了这个用例的关键位置（LED / 按键 / OLED / 接线）。
+- [ ] `serial.txt` 非空。F10 例外：它的日志本来就正常。
+- [ ] 同一个用例的 A/B/C 三组共用这一张照片和这个问题。
+
+### 6. 跑三组对比
+
+```bash
+export MODELBEST_API_KEY=xxx            # PowerShell: $env:MODELBEST_API_KEY="xxx"
+python tools/eval.py run --dry-run      # 先看计划：12 × 3 × 3 = 108 次
+python tools/eval.py run
+```
+
+- 结果写到 `eval/run-<时间>/`，每次调用一个 json。
+- 中断了重跑同一条命令就是断点续跑。
+- 缺照片的用例整组跳过，缺串口的只跳过 C 组，报告里会列出来。
+- Key 不会写进任何结果文件。
+
+### 7. 盲评打分
+
+```bash
+python tools/eval.py sheet eval/run-<时间>
+```
+
+生成两份表：`blind.csv`（打乱顺序的三份答案，没有组名）和 `blind.key.csv`（答案编号对应哪组）。
+**打分时只看 `blind.csv`**，按 1-5 分填「定位准确」「可执行」「无编造」，留空表示没评。
+然后在终端汇总：
+
+```bash
+python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.key.csv
+```
+
+`score` 只对人工填的分数求平均，不替人判断答案好不好。
+`report.md` 里也没有质量分——那是刻意的。
+
+### 8. 归档
+
+把 `eval/run-<时间>/` 提交（json 很小），连同填好的 `blind.csv`。
+提交前确认：没有 Key、没有 Token、没有拍到人脸。
+
+---
+
+## 复现检查表
+
+| 检查项 | 命令 | 期望 |
+|---|---|---|
+| 电脑端流程 | `python -m pytest tests -q` | 全部通过 |
+| 知识库 | `python tools/test_kb.py` | 检索命中列表与改动前一致 |
+| 回放 | `python tools/replay.py samples/records/<目录>` | 「与 answer.json 完全一致」 |
+| 用例完整 | `python -m pytest tests/test_t4_cases.py -q` | 12 个用例齐全、问题里没有答案 |
+| 评测计划 | `python tools/eval.py run --dry-run` | 108 次调用，缺数据的用例被列出 |
+| 三组结果 | `python tools/eval.py run` | `eval/run-<时间>/` 下有 108 个 json |
+| 盲评 | `python tools/eval.py score ...` | 打印 A/B/C 三组的平均分 |
+
+## 现在还缺的（必须人来做）
+
+1. 固件没有在真机上编译、烧录过，`firmware/README.md` 只给了步骤。
+2. 12 个用例的 `photo.jpg` 和 `serial.txt` 还没有，`testcases/` 里只有 `case.yaml`。
+3. `samples/records/` 里还没有真实的回放记录。
+4. 盲评没有打分，`eval/` 里没有结果。
+
+这四件事没做完之前，仓库里能验证的只有电脑端流程：69 条测试、知识库自测、回放逻辑。

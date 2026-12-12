@@ -1,0 +1,9 @@
+# 电脑端（回放、评测、测试）的依赖。
+# 板子上的 maix / numpy / aplay 由松果CAM 的系统镜像提供，不在这里装。
+requests>=2.31     # MAP 客户端：shared/pcamp/map_api.py
+PyYAML>=6.0        # 读 testcases/*/case.yaml：tools/eval.py
+pytest>=8.0        # tests/
+
+# 另外两个不通过 pip 装的东西：
+#   openssh 客户端（ssh / scp）—— tools/board.py 部署和拉记录要用
+#   arm-none-eabi-gcc + STM32F1 HAL 包—— 只在编译 firmware/ 时需要
