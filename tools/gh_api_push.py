@@ -11,6 +11,7 @@ import base64
 import json
 import os
 import subprocess
+import time
 import sys
 
 
@@ -19,15 +20,21 @@ def git(*args, binary=False):
         else subprocess.run(["git", *args], stdout=subprocess.PIPE, check=True).stdout.decode().strip()
 
 
-def gh(method, path, body=None):
-    cmd = ["gh", "api", "-X", method, path]
-    if body is not None:
-        cmd += ["--input", "-"]
-    proc = subprocess.run(cmd, input=json.dumps(body).encode() if body is not None else None,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if proc.returncode:
-        raise RuntimeError(f"{method} {path} 失败: {proc.stderr.decode(errors='replace')[:200]}")
-    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+def gh(method, path, body=None, tries=5):
+    """调 GitHub API。代理偶发断连（unexpected EOF / 502），失败自动重试；写操作失败后重试是安全的（内容按哈希去重）。"""
+    last = ""
+    for attempt in range(tries):
+        cmd = ["gh", "api", "-X", method, path]
+        if body is not None:
+            cmd += ["--input", "-"]
+        proc = subprocess.run(cmd, input=json.dumps(body).encode() if body is not None else None,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode == 0:
+            return json.loads(proc.stdout) if proc.stdout.strip() else {}
+        last = proc.stderr.decode(errors="replace")[:200]
+        print(f"  重试 {attempt + 1}/{tries - 1}：{method} {path.split('/')[-1] or path} - {last.splitlines()[-1][:90]}", flush=True)
+        time.sleep(2 + attempt * 2)
+    raise RuntimeError(f"{method} {path} 失败: {last}")
 
 
 def main():
