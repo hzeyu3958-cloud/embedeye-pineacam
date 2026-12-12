@@ -6,8 +6,24 @@
 import base64
 import binascii
 import json
+import logging
+import socket
+from urllib.parse import urlsplit
 
 import requests
+
+
+def _proxy_alive(proxy, timeout=0.6):
+    """代理端口有监听才算可用。板子直连网络时，配置里残留的隧道地址不应让请求失败。"""
+    parts = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    host, port = parts.hostname, parts.port or 8080
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 class MapError(Exception):
@@ -22,6 +38,10 @@ class MapClient:
         self.base = cfg["base_url"].rstrip("/")
         self.key = cfg.get("api_key", "")
         proxy = cfg.get("proxy") or None
+        if proxy and not _proxy_alive(proxy):
+            # 配置里的代理通常是从电脑借网络用的 USB 隧道；板子自己能上网时它就不该再被使用
+            logging.getLogger("pcamp.map").warning("代理 %s 不可用，改为直连", proxy)
+            proxy = None
         self.proxies = {"http": proxy, "https": proxy} if proxy else None
         self.timeout = (10, 90)          # 连接 / 读
 

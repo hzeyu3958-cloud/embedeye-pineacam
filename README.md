@@ -1,6 +1,6 @@
 # 松果CAM 上的两个应用
 
-运行在松果CAM（Sipeed MaixCAM2，MaixPy 4.12.6）。大模型全部走 MAP 平台（`api.modelbest.cn`），板上负责采集、界面、离线语音识别和播放。
+OpenBMB 黑客松作品，运行在松果CAM（Sipeed MaixCAM2，MaixPy 4.12.6）。大模型全部走 MAP 平台（`api.modelbest.cn`），板上负责采集、界面、离线语音识别和播放。
 
 | 应用 | 目录 | 一句话 |
 |---|---|---|
