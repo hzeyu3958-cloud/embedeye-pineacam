@@ -20,7 +20,7 @@ from pcamp.config import load
 from pcamp.map_api import MapClient, MapError
 from pcamp.ui import ACCENT, AMBER, BG, FG, MUTED, RED, Button, Ui, rgb
 
-from . import memory, pipeline
+from . import memory, pipeline, records
 from .kb import KnowledgeBase
 
 log = logging.getLogger("embedeye")
@@ -239,8 +239,9 @@ class EmbedEyeApp:
             if not self.alive(job):
                 return
             self.status = "分析中…"
+            serial_text = self.serial_snapshot()
             result = pipeline.diagnose(self.client, self.kb, self.question, jpeg,
-                                       serial_text=self.serial_snapshot(),
+                                       serial_text=serial_text,
                                        history=self.session.context(),
                                        model=self.cfg["ee_model"])
             if not self.alive(job):
@@ -252,6 +253,7 @@ class EmbedEyeApp:
             self.answer = result.answer
             self.session.add(self.question, result.answer)
             self.state, self.page = "answer", 0
+            self._save_record(result, jpeg, serial_text)
             log.info("回答(%s): %s", result.intent_label, result.answer.conclusion)
             if self.cfg["speak"] and result.answer.oral:
                 self.status = "播报中…"
@@ -274,6 +276,18 @@ class EmbedEyeApp:
         except Exception as exc:
             log.warning("读串口快照失败: %s", exc)
             return ""
+
+    def _save_record(self, result, jpeg, serial_text):
+        """把这次提问存到 data/records/<时间戳>/；写失败只打日志，不影响回答。"""
+        try:
+            info = self.serial.info() if self.serial is not None else {}
+            directory = records.new_dir(self.data_dir, tag="board")
+            records.save(directory, self.question, result, jpeg=jpeg, serial_text=serial_text,
+                         use_kb=True, baud=info.get("baud"),
+                         baud_switched=info.get("switched", False),
+                         serial_ok=info.get("ok", True))
+        except Exception as exc:
+            log.warning("记录保存失败: %s", exc)
 
     def _speak(self, job, text):
         for attempt in range(2):                     # TTS 偶发 400，重试一次
