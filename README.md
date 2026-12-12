@@ -1,0 +1,127 @@
+# 松果CAM 上的两个应用
+
+OpenBMB 黑客松作品，运行在松果CAM（Sipeed MaixCAM2，MaixPy 4.12.6）。大模型全部走 MAP 平台（`api.modelbest.cn`），板上负责采集、界面、离线语音识别和播放。
+
+| 应用 | 目录 | 一句话 |
+|---|---|---|
+| **EmbedEye 实验助教** | `apps/embedeye/` | 对着开发板、代码或报错窗口提问：看画面、查知识库，给出结论、原因和检查步骤，并整理成学习笔记 |
+| 松果之眼 | `apps/pineacam_eye/` | 拍一张，MiniCPM-V 说出看到什么，VoxCPM 念出来 |
+
+## EmbedEye
+
+**用法**：首页点「EmbedEye 实验助教」→ 对准要问的东西 → 点「提问」说出问题（说完停顿一下自动结束），或点四个快捷按钮（接线检查 / 报错分析 / 代码解释 / 下一步）→ 屏幕分页显示「结论、可能原因、检查步骤」，同时口播结论 → 点「再问」继续追问 → 点「笔记」把本次问答整理成学习笔记（存在板子 `/maixapp/apps/embedeye/data/notes/`）。
+
+**处理流程**（一次提问）：
+
+```
+语音 ─► SenseVoice 离线识别（板上 NPU，约 1.3s）─┐
+快捷按钮 ────────────────────────────────────────┤
+                                                  ▼
+拍照 1280x720 ─► 关闭摄像头 ─► 规则路由（6 类）─► 知识库检索（96 条，本地）
+                                                  ▼
+                     MiniCPM-V-4.7-35B-A3B：画面 + 问题 + 知识库 + 最近问答 ─► 结论 / 原因 / 步骤 / 口播
+                                                  ▼
+                              屏幕：完整回答分页显示      扬声器：VoxCPM2 口播结论
+```
+
+- **六个功能**：电路接线检查、代码解释、编译/运行报错分析、实验步骤引导、FreeRTOS 调试、学习笔记生成。
+- **记忆体**：保留最近 3 轮问答，连续追问不用重复背景（实测“下一步该做什么”能接上前面的报错诊断）。
+- **不编造**：画面里没有相关内容时直说（实测对着耳机问“接线有没有问题”，它回答“画面里是耳机和桌面，无法进行接线检查”）。
+- **知识库**：`apps/embedeye/kb/`，覆盖 C 语言与报错、STM32、FreeRTOS、电路、51 单片机、常用模块、Arduino/ESP32、实验流程；资料来源见 `kb/SOURCES.md`。
+
+**设计取舍**：
+
+- 意图路由用规则而不是模型——实测 MAP 上的小文本模型做分类合格率只有 1/7 ~ 3/7，规则又快又稳。
+- 不单独调 OCR——强版视觉模型自己就能读出屏幕上的报错文字，省掉一次 2 秒的调用。
+- 语音识别用板上的 SenseVoice 而不是云端——离线可用、不涉及回声问题；代价是需要关闭 AI-ISP（应用会自动关，弱光画质略降）。
+
+## 目录
+
+```
+apps/
+  embedeye/            EmbedEye（部署到 /maixapp/apps/embedeye）
+    app.yaml  main.py  icon.png
+    embedeye/ee.py       主流程与状态机
+    embedeye/router.py   规则路由
+    embedeye/kb.py       知识库检索
+    embedeye/answer.py   提示词与答案解析
+    embedeye/memory.py   会话记忆与笔记
+    kb/*.md              知识库（8 个文件 96 条）+ SOURCES.md
+  pineacam_eye/        松果之眼（部署到 /maixapp/apps/pineacam_eye）
+shared/pcamp/          两个应用共用的模块（部署时拷进各自目录）
+  config.py            配置：默认值 <- /root/pineacam/config.json <- 环境变量
+  map_api.py           MAP 客户端：对话/看图 + VoxCPM 流式语音
+  asr.py               SenseVoice 封装 + 麦克风 VAD 录音
+  audio_out.py         aplay 流式播放 + WAV 分片剥头
+  ui.py                自适应界面、触摸按钮
+  busy.py              busy 标记（与 OTA 更新器协作）
+tools/
+  board.py             deploy / run / set-key / set-proxy / status / tunnel
+  usbbridge.py         USB 网桥：板子借用电脑网络（无需 Wi-Fi、无需管理员权限）
+  hwtest.py            板端硬件自检
+  test_kb.py           知识库/路由/解析的本地自测
+  probe_*.py           模型能力探测脚本（意图分类、视觉与 OCR）
+pineacam-docs/         官方开发文档
+_ref/                  参考资料（MaixPy 官方示例、官方预装应用源码，只读）
+testdata/              测试图片（带编译报错的代码截图）
+```
+
+## 首次使用
+
+```bash
+# 0. USB 连接板子，配一次免密（密码 sipeed）
+ssh-copy-id root@10.113.34.1          # 板子 IP：电脑 USB 网卡地址末位改成 1
+
+# 1. 体检
+python tools/board.py status
+
+# 2. 板子没连 Wi-Fi 时，借电脑的网络（保持运行）
+python tools/board.py tunnel
+
+# 3. 写入 MAP 个人 API Key（platform.modelbest.cn 控制台 → API Keys；只读电脑环境变量，不经过对话）
+export MODELBEST_API_KEY=xxx          # PowerShell: $env:MODELBEST_API_KEY="xxx"
+python tools/board.py set-key
+
+# 4. 部署，首页会出现两个应用
+python tools/board.py deploy
+```
+
+## 调试
+
+```bash
+python tools/board.py run --app embedeye --seconds 60            # 暂停启动器，直接跑并看日志
+python tools/board.py run --app embedeye --ee-auto "这个报错是什么意思|下一步该做什么" \
+    --ee-image root/pineacam_dev/error_screen_1280.jpg --seconds 60   # 自动提问 + 固定图片代替拍照
+python tools/board.py run --app pineacam_eye --autoshoot 4 --seconds 30
+python tools/board.py run --app embedeye --speak 0                # 只出字不出声
+```
+
+板上日志：`/tmp/embedeye.log`、`/tmp/pineacam_eye.log`。`--ee-image` 的路径不要以 `/` 开头（Git Bash 会把它转成 Windows 路径）。
+
+## 配置（板上 `/root/pineacam/config.json`）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `api_key` | 空 | MAP 个人 Key；也可用环境变量 `MODELBEST_API_KEY` |
+| `proxy` | 空 | 如 `http://127.0.0.1:18080`，配合 `python tools/board.py tunnel` |
+| `vision_model` | `MiniCPM-V-4.7-35B-A3B` | 松果之眼看图模型 |
+| `ee_model` | `MiniCPM-V-4.7-35B-A3B` | EmbedEye 用的模型 |
+| `ee_capture` | `[1280, 720]` | EmbedEye 拍照分辨率（相机实测最高 1280x720） |
+| `ee_mic_volume` | 55 | 麦克风增益（100 时外放会削波） |
+| `ee_auto_ai_isp` | true | 语音识别需要 NPU，自动关闭 AI-ISP |
+| `tts_model` / `tts_voice` | `VoxCPM2` / `default` | 语音合成 |
+| `volume` | 80 | 软件音量 0–100 |
+| `speak` | true | 是否语音播报 |
+
+## 板端约定（都已遵守）
+
+- 拍完先 `close()` 摄像头再请求模型，重新打开前留 0.3s 让缓冲池释放（否则容易 `AX_POOL` 错误）
+- 播放走 `aplay -D plughw:0,1` 子进程：`maix` 的 `Player.play()` 阻塞期间不释放 GIL，会冻住界面
+- 使用摄像头/模型期间把 PID 写进 `/maixapp/modelbest/run/busy`，结束后清除并 `boot.py resume`，避免 OTA 在演示中途升级
+- 摄像头、麦克风、扬声器同一时间只能被一个程序占用：跑这两个应用时先退出 O5 Harness
+
+## 已知限制
+
+- 界面效果无法远程截图验证（这块板的显示不走 `/dev/fb0`），以真机目测为准。
+- 识别准确率依赖 SenseVoice 对中英混说的处理，专业术语（如 `HAL_GPIO_TogglePin`）可能识别不准；说不上来时用快捷按钮。
+- 知识库是人工整理的 96 条，覆盖不到的问题由模型自身知识回答。
