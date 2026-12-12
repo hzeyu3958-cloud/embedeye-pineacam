@@ -18,6 +18,7 @@ for path in (FAKE_MAIX, ROOT / "apps" / "embedeye", ROOT / "shared"):
 def app(tmp_path, monkeypatch):
     """一个跑在电脑上的 EmbedEyeApp：界面/摄像头都是桩，不联网、不出声。"""
     monkeypatch.setenv("PINEACAM_EE_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("PINEACAM_EE_SERIAL", "0")      # 默认不碰串口，需要的用例自己塞 probe
     monkeypatch.delenv("PINEACAM_EE_AUTO", raising=False)
     import embedeye.ee as ee
 

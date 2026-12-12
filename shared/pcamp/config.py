@@ -20,6 +20,11 @@ DEFAULTS = {
     "ee_capture": [1280, 720],             # 拍照分辨率；相机实测最高支持 1280x720，屏幕文字更清晰
     "ee_mic_volume": 55,                   # 麦克风增益；100 时外放会削波
     "ee_auto_ai_isp": True,                # 语音识别占用 NPU，需要关闭 AI-ISP（会略降弱光画质）
+    # 目标板调试串口：只接 目标板 TX -> 相机 RX + 共地，3.3V 电平
+    "ee_serial": True,
+    "ee_serial_device": "/dev/ttyS4",
+    "ee_serial_baud": 115200,
+    "ee_serial_pins": [["A21", "UART4_TX"], ["A22", "UART4_RX"]],
     "camera": [640, 480],
     "jpeg_quality": 90,
     "ae_settle_s": 1.2,        # 官方实测：前 ~1s 的帧曝光未收敛，发白
@@ -42,6 +47,8 @@ def load(path=None):
     cfg["proxy"] = (cfg.get("proxy") or "").strip() or os.environ.get("PINEACAM_PROXY", "").strip()
     if os.environ.get("PINEACAM_SPEAK") is not None:          # 调试：PINEACAM_SPEAK=0 只出字不出声
         cfg["speak"] = os.environ["PINEACAM_SPEAK"].strip().lower() in ("1", "true", "yes", "on")
+    if os.environ.get("PINEACAM_EE_SERIAL") is not None:      # 调试：PINEACAM_EE_SERIAL=0 不碰串口
+        cfg["ee_serial"] = os.environ["PINEACAM_EE_SERIAL"].strip().lower() in ("1", "true", "yes", "on")
     return cfg
 
 

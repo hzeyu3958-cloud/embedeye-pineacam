@@ -20,7 +20,7 @@ from pcamp.config import load
 from pcamp.map_api import MapClient, MapError
 from pcamp.ui import ACCENT, AMBER, BG, FG, MUTED, RED, Button, Ui, rgb
 
-from . import memory, pipeline, records
+from . import memory, pipeline, records, serial_probe
 from .kb import KnowledgeBase
 
 log = logging.getLogger("embedeye")
@@ -55,7 +55,7 @@ class EmbedEyeApp:
         self.kb = KnowledgeBase(os.path.join(os.path.dirname(here), "kb"))
         self.data_dir = os.environ.get("PINEACAM_EE_DATA", "/maixapp/apps/embedeye/data")
         self.session = memory.Session()
-        self.serial = None            # 串口采集器（T2），None 表示没接
+        self.serial = self._start_serial()   # 目标板调试串口；关掉或打不开时为 None
         self.last_result = None       # 最近一次诊断的完整结果（记录用）
         self.asr = SpeechRecognizer(auto_disable_ai_isp=bool(self.cfg.get("ee_auto_ai_isp", True)))
         self.asr.start()
@@ -120,6 +120,20 @@ class EmbedEyeApp:
         # 取景区：页眉之下、提示区之上
         self.area = (0, HEADER_H, w, self.chip_row_y - NOTICE_H - HEADER_H)
         self.page_btn = Button("page", 0, HEADER_H, w, bar_y - HEADER_H, "")
+
+    def _start_serial(self):
+        """启动串口采集：设备、引脚、波特率都可配置，打不开不影响其它功能。"""
+        if not self.cfg.get("ee_serial", True):
+            return None
+        try:
+            probe = serial_probe.SerialProbe(
+                device=self.cfg.get("ee_serial_device") or serial_probe.DEFAULT_DEVICE,
+                baud=int(self.cfg.get("ee_serial_baud") or serial_probe.DEFAULT_BAUD),
+                pins=[tuple(p) for p in (self.cfg.get("ee_serial_pins") or serial_probe.DEFAULT_PINS)])
+            return probe.start()
+        except Exception as exc:
+            log.warning("串口采集没起来: %s", exc)
+            return None
 
     def using_test_image(self):
         """调试模式：用固定图片代替拍照。"""
@@ -277,6 +291,19 @@ class EmbedEyeApp:
             log.warning("读串口快照失败: %s", exc)
             return ""
 
+    def serial_hint(self):
+        """串口没读到内容时给界面的提示；正常、或没启用串口时返回空串。"""
+        probe = self.serial
+        if probe is None:
+            return ""
+        try:
+            info = probe.info()
+        except Exception:
+            return ""
+        if info.get("ok"):
+            return ""
+        return info.get("error") or "未读到串口：检查目标板 TX→相机 RX、两边共地"
+
     def _save_record(self, result, jpeg, serial_text):
         """把这次提问存到 data/records/<时间戳>/；写失败只打日志，不影响回答。"""
         try:
@@ -389,6 +416,8 @@ class EmbedEyeApp:
             ui.paragraph(12, y, self.w - 24, self.notice, self.notice_color, 0.78)
         elif not self.client.key:
             ui.paragraph(12, y, self.w - 24, "未配置 MAP API Key：只能预览，提问后会提示。", RED, 0.78)
+        elif self.serial_hint():
+            ui.paragraph(12, y, self.w - 24, self.serial_hint(), AMBER, 0.78)
         else:
             ui.paragraph(12, y, self.w - 24, "点「提问」说出问题，说完停顿一下自动结束；或点下面的快捷提问。", MUTED, 0.78)
 
@@ -562,6 +591,8 @@ class EmbedEyeApp:
                 self.stop_worker()
                 if self.listener is not None:
                     self.listener.stop()
+                if self.serial is not None:
+                    self.serial.stop()
                 self.close_camera()
                 self.asr.close()
                 self.ui.close()
