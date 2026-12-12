@@ -20,8 +20,7 @@ from pcamp.config import load
 from pcamp.map_api import MapClient, MapError
 from pcamp.ui import ACCENT, AMBER, BG, FG, MUTED, RED, Button, Ui, rgb
 
-from . import answer as ans
-from . import memory, router
+from . import memory, pipeline
 from .kb import KnowledgeBase
 
 log = logging.getLogger("embedeye")
@@ -56,6 +55,8 @@ class EmbedEyeApp:
         self.kb = KnowledgeBase(os.path.join(os.path.dirname(here), "kb"))
         self.data_dir = os.environ.get("PINEACAM_EE_DATA", "/maixapp/apps/embedeye/data")
         self.session = memory.Session()
+        self.serial = None            # 串口采集器（T2），None 表示没接
+        self.last_result = None       # 最近一次诊断的完整结果（记录用）
         self.asr = SpeechRecognizer(auto_disable_ai_isp=bool(self.cfg.get("ee_auto_ai_isp", True)))
         self.asr.start()
 
@@ -237,26 +238,24 @@ class EmbedEyeApp:
                 self.question = preset
             if not self.alive(job):
                 return
-            intent, info = router.classify(self.question)
-            self.intent_label = info["label"]
             self.status = "分析中…"
-            use_image = info["image"] and jpeg is not None
-            snippets = [] if intent == "notes" else self.kb.search(self.question + " " + self.intent_label)
-            messages = ans.build_messages(self.question, self.intent_label, router.FOCUS[intent], snippets,
-                                          self.session.context(), has_image=use_image)
-            text = self.client.complete(self.cfg["ee_model"], messages, images=[jpeg] if use_image else None)
+            result = pipeline.diagnose(self.client, self.kb, self.question, jpeg,
+                                       serial_text=self.serial_snapshot(),
+                                       history=self.session.context(),
+                                       model=self.cfg["ee_model"])
             if not self.alive(job):
                 return
-            result = ans.parse(text)
-            if result.is_empty():
+            if result.answer.is_empty():
                 raise RuntimeError("模型没有返回有效内容，请再问一次")
-            self.answer = result
-            self.session.add(self.question, result)
+            self.last_result = result
+            self.intent_label = result.intent_label
+            self.answer = result.answer
+            self.session.add(self.question, result.answer)
             self.state, self.page = "answer", 0
-            log.info("回答(%s): %s", self.intent_label, result.conclusion)
-            if self.cfg["speak"] and result.oral:
+            log.info("回答(%s): %s", result.intent_label, result.answer.conclusion)
+            if self.cfg["speak"] and result.answer.oral:
                 self.status = "播报中…"
-                self._speak(job, result.oral)
+                self._speak(job, result.answer.oral)
             if self.alive(job):
                 self.status = "完成"
         except MapError as exc:
@@ -264,6 +263,17 @@ class EmbedEyeApp:
         except Exception as exc:
             self._fail(f"{type(exc).__name__}: {str(exc)[:90]}", job)
             log.exception("提问流程异常")
+
+    def serial_snapshot(self):
+        """提问时的串口快照；没接串口或串口打不开时返回空串，不影响提问。"""
+        probe = self.serial
+        if probe is None:
+            return ""
+        try:
+            return probe.snapshot()
+        except Exception as exc:
+            log.warning("读串口快照失败: %s", exc)
+            return ""
 
     def _speak(self, job, text):
         for attempt in range(2):                     # TTS 偶发 400，重试一次

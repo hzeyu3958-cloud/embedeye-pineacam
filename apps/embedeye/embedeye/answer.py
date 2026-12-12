@@ -13,7 +13,7 @@ SYSTEM = (
     "电路接线实验的学生和工程师。\n"
     "回答规则：\n"
     "1. 先给结论，再列可能原因，后给检查步骤（3到5条，每条一句话，用户可以照着做）。\n"
-    "2. 只依据【画面】【问题】【知识库】【最近的问答】回答。画面看不清、或里面没有相关内容时直接说明，"
+    "2. 只依据{sources}回答。画面看不清、或里面没有相关内容时直接说明，"
     "绝不编造看到了什么；硬件判断一律用“可能原因 + 检查建议”的说法。\n"
     "3. 只用中文（专有名词、函数名、报错原文保留原文），不用 Markdown 符号。\n"
     "4. 严格按下面的格式输出，不要有任何其他内容：\n"
@@ -22,6 +22,20 @@ SYSTEM = (
     "【检查步骤】\n1. \n2. \n3. \n"
     "【口播】用一两句口语说出结论和最要紧的第一步，不超过60字"
 )
+
+SOURCES_NO_SERIAL = "【画面】【问题】【知识库】【最近的问答】"
+SOURCES_SERIAL = "【画面】【问题】【知识库】【最近的问答】【串口】"
+SERIAL_RULE = (
+    "\n5. 【串口】是目标板自己打印的内容，可以直接引用其中的行；里面没出现的报错、变量、寄存器值不许补全或编造。"
+    "串口可能是乱码或波特率不对，看不出内容时就说看不出，不要猜。"
+)
+
+
+def system_prompt(has_serial=False):
+    """有串口时才在系统提示词里列出【串口】，否则模型不会去编一段不存在的串口。"""
+    if has_serial:
+        return SYSTEM.format(sources=SOURCES_SERIAL) + SERIAL_RULE
+    return SYSTEM.format(sources=SOURCES_NO_SERIAL)
 
 
 @dataclass
@@ -108,7 +122,7 @@ def _split_list(block, skip=""):
     return _take(out)
 
 
-def build_messages(question, intent, focus, kb_snippets, history, has_image=True):
+def build_messages(question, intent, focus, kb_snippets, history, has_image=True, serial_text=""):
     parts = [f"【问题】{question}", f"【问题类型】{intent}"]
     if focus:
         parts.append(f"【回答重点】{focus}")
@@ -117,7 +131,9 @@ def build_messages(question, intent, focus, kb_snippets, history, has_image=True
         parts.append("【知识库】\n" + "\n\n".join(kb_snippets))
     if history:
         parts.append("【最近的问答】\n" + "\n".join(history))
-    return [{"role": "system", "content": SYSTEM},
+    if serial_text:
+        parts.append("【串口】目标板串口的最后一段输出（可能不完整、可能乱码）：\n" + serial_text)
+    return [{"role": "system", "content": system_prompt(bool(serial_text))},
             {"role": "user", "content": "\n\n".join(parts)}]
 
 
