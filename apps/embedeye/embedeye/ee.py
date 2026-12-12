@@ -38,7 +38,15 @@ CHIPS = [
 ]
 
 
+class Job:
+    """一次工作线程的执行凭据。取消后，旧线程不许再写任何界面状态。"""
+
+    def __init__(self):
+        self.cancel = threading.Event()
+
+
 class EmbedEyeApp:
+    JOIN_TIMEOUT = 3.0            # 等待工作线程退出的上限（测试里调小）
     def __init__(self):
         self.cfg = load()
         self.ui = Ui()
@@ -46,7 +54,7 @@ class EmbedEyeApp:
         self.w, self.h = self.ui.w, self.ui.h
         here = os.path.dirname(os.path.abspath(__file__))
         self.kb = KnowledgeBase(os.path.join(os.path.dirname(here), "kb"))
-        self.data_dir = "/maixapp/apps/embedeye/data"
+        self.data_dir = os.environ.get("PINEACAM_EE_DATA", "/maixapp/apps/embedeye/data")
         self.session = memory.Session()
         self.asr = SpeechRecognizer(auto_disable_ai_isp=bool(self.cfg.get("ee_auto_ai_isp", True)))
         self.asr.start()
@@ -63,8 +71,8 @@ class EmbedEyeApp:
         self.state = "preview"        # preview | listen | think | answer | notes
         self.listener = None
         self.worker = None
+        self.job = None               # 当前有效的工作线程凭据，过期的线程不许写状态
         self.busy = False
-        self.cancel = threading.Event()
         self.sink = None
         self.sink_lock = threading.Lock()
         self.done_at = 0.0
@@ -169,30 +177,53 @@ class EmbedEyeApp:
 
     # ------------------------------------------------------------ 工作线程
     def start_worker(self, target, *args):
-        self.cancel.clear()
+        """开一个新的工作线程；target(job, *args)，用 job 判断自己是否已经过期。"""
+        self.stop_worker()                     # 上一个问答立即过期，它的线程不许再写状态
+        job = Job()
+        self.job = job
         self.busy, self.error, self.answer, self.status = True, "", None, ""
         self.done_at = 0.0
-        self.worker = threading.Thread(target=target, args=args, name="ee-worker", daemon=True)
+        self.worker = threading.Thread(target=self._run_job, args=(job, target, args),
+                                       name="ee-worker", daemon=True)
         self.worker.start()
 
+    def _run_job(self, job, target, args):
+        try:
+            target(job, *args)
+        except Exception:
+            log.exception("工作线程异常")
+            if self.alive(job):
+                self._fail("内部错误，请再试一次", job)
+        finally:
+            if self.alive(job):
+                self.busy = False
+                self.done_at = time.monotonic()
+
+    def alive(self, job):
+        """job 仍是当前 job 且未被取消，才允许写界面状态。"""
+        return job is self.job and not job.cancel.is_set()
+
     def stop_worker(self):
-        if not self.busy:
-            return
-        self.cancel.set()
+        job = self.job
+        if job is not None:
+            job.cancel.set()
         with self.sink_lock:
             if self.sink is not None:
                 self.sink.stop()
-        if self.worker is not None and self.worker is not threading.current_thread():
-            self.worker.join(timeout=3.0)
+        worker, self.worker = self.worker, None
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=self.JOIN_TIMEOUT)
         self.busy = False
 
-    def _fail(self, message):
+    def _fail(self, message, job):
+        if not self.alive(job):
+            return
         self.error = message[:200]
         self.status = "出错"
         self.state, self.page = "answer", 0
         log.error("%s", message)
 
-    def _ask(self, pcm, jpeg, preset):
+    def _ask(self, job, pcm=None, jpeg=None, preset=None):
         try:
             if not self.client.key:
                 raise MapError("还没配置 MAP API Key：写入 /root/pineacam/config.json 的 api_key")
@@ -204,7 +235,7 @@ class EmbedEyeApp:
                     raise RuntimeError("没听清，请离麦克风近一点再说一次")
             else:
                 self.question = preset
-            if self.cancel.is_set():
+            if not self.alive(job):
                 return
             intent, info = router.classify(self.question)
             self.intent_label = info["label"]
@@ -214,7 +245,7 @@ class EmbedEyeApp:
             messages = ans.build_messages(self.question, self.intent_label, router.FOCUS[intent], snippets,
                                           self.session.context(), has_image=use_image)
             text = self.client.complete(self.cfg["ee_model"], messages, images=[jpeg] if use_image else None)
-            if self.cancel.is_set():
+            if not self.alive(job):
                 return
             result = ans.parse(text)
             if result.is_empty():
@@ -225,18 +256,16 @@ class EmbedEyeApp:
             log.info("回答(%s): %s", self.intent_label, result.conclusion)
             if self.cfg["speak"] and result.oral:
                 self.status = "播报中…"
-                self._speak(result.oral)
-            self.status = "完成"
+                self._speak(job, result.oral)
+            if self.alive(job):
+                self.status = "完成"
         except MapError as exc:
-            self._fail(str(exc))
+            self._fail(str(exc), job)
         except Exception as exc:
-            self._fail(f"{type(exc).__name__}: {str(exc)[:90]}")
+            self._fail(f"{type(exc).__name__}: {str(exc)[:90]}", job)
             log.exception("提问流程异常")
-        finally:
-            self.busy = False
-            self.done_at = time.monotonic()
 
-    def _speak(self, text):
+    def _speak(self, job, text):
         for attempt in range(2):                     # TTS 偶发 400，重试一次
             parser = WavStreamParser()
             sink = AplaySink(volume=int(self.cfg["volume"]))
@@ -244,16 +273,16 @@ class EmbedEyeApp:
                 self.sink = sink
             try:
                 for chunk in self.client.tts_wav_stream(text, self.cfg["tts_model"], self.cfg["tts_voice"]):
-                    if self.cancel.is_set():
+                    if not self.alive(job):
                         return
                     pcm = parser.feed(chunk)
                     if pcm:
                         sink.write(pcm, parser.rate)
                 tail = parser.flush()
-                if tail and not self.cancel.is_set():
+                if tail and self.alive(job):
                     sink.write(tail, parser.rate)
-                if not self.cancel.is_set() and sink.playing():
-                    sink.close()                     # 等 aplay 把尾巴放完
+                if self.alive(job) and sink.playing():
+                    sink.close()                     # 等 aplay 把尾巴放完；被 stop() 时这里会被打断
                 return
             except MapError as exc:
                 if attempt or exc.status in (401, 404):
@@ -266,21 +295,21 @@ class EmbedEyeApp:
                     if self.sink is sink:
                         self.sink = None
 
-    def _make_notes(self):
+    def _make_notes(self, job):
         try:
             text = self.client.complete(self.cfg["ee_model"], memory.notes_messages(self.session.transcript()), max_tokens=900)
-            if self.cancel.is_set():
+            if not self.alive(job):
                 return
-            self.note_blocks = memory.parse_notes(text)
-            self.note_path = memory.save_notes(memory.to_markdown(self.note_blocks, time.time()), self.data_dir)
+            blocks = memory.parse_notes(text)
+            path = memory.save_notes(memory.to_markdown(blocks, time.time()), self.data_dir)
+            self.note_blocks, self.note_path = blocks, path
             self.state, self.page = "notes", 0
             log.info("笔记已保存: %s", self.note_path)
         except Exception as exc:
-            self.flash(f"笔记生成失败：{str(exc)[:60]}", RED)
-            self.state = "answer"
             log.exception("笔记生成失败")
-        finally:
-            self.busy = False
+            if self.alive(job):
+                self.flash("笔记生成失败", RED)
+                self._fail(f"笔记生成失败：{str(exc)[:60]}", job)
 
     # ------------------------------------------------------------ 绘制
     def flash(self, message, color=FG, seconds=4):
@@ -366,6 +395,8 @@ class EmbedEyeApp:
             return [("出了点问题", RED, 0.8), (self.error, FG, 0.85),
                     ("你的问题：" + self.question, MUTED, 0.75)] if self.question else [("出了点问题", RED, 0.8), (self.error, FG, 0.85)]
         a = self.answer
+        if a is None:                              # 笔记失败等情况下可能没有回答，不能崩
+            return [("没有可显示的内容", AMBER, 0.8), ("点「提问」再问一次", MUTED, 0.8)]
         return ([("问：" + self.question, MUTED, 0.72), ("结论", AMBER, 0.72), (a.conclusion, FG, 0.9),
                  ("可能原因", AMBER, 0.72)] + [("· " + c, FG, 0.8) for c in a.causes] +
                 [("检查步骤", AMBER, 0.72)] + [(f"{i}. {s}", FG, 0.85) for i, s in enumerate(a.steps, 1)])
@@ -427,7 +458,7 @@ class EmbedEyeApp:
             if not self.open_camera():
                 self.flash("摄像头打不开：先退出其他用摄像头的应用", RED)
 
-    def begin_question(self, preset=None):
+    def begin_question(self, preset=None, pcm=None):
         jpeg = None
         self.photo, self.photo_small = None, None
         if self.using_test_image():
@@ -449,9 +480,10 @@ class EmbedEyeApp:
                 self.photo = None
             self.close_camera()
         self.state, self.status, self.page = "think", "识别中…" if preset is None else "分析中…", 0
-        self.start_worker(self._ask, None, jpeg, preset)
+        self.start_worker(self._ask, pcm, jpeg, preset)   # 录音必须随提问一起送进识别
 
     def _aborted(self, message, color=RED):
+        self.state = "preview"                     # 不能停在“正在听”/“处理中”
         self.flash(message, color)
         self.preview_since = time.monotonic()      # 自动提问：等下一个周期再试，绝不空转
 
@@ -488,7 +520,7 @@ class EmbedEyeApp:
         log.info("录音结束 state=%s 音频=%.1fs %s", l.state, len(l.pcm) / 32000.0, l.error or "")
         if l.state == "done":
             threading.Thread(target=beep, kwargs={"duration": 0.07, "freq": 880, "volume": 40}, daemon=True).start()
-            self.begin_question()
+            self.begin_question(pcm=l.pcm)
         else:
             if l.state == "empty":
                 self.flash("没听到声音，点「提问」后再说一次", AMBER)

@@ -90,6 +90,7 @@ class AplaySink:
         self.volume = volume
         self.device = device
         self.proc = None
+        self.draining = None        # close() 期间还在排空尾音的进程，给 stop() 用
         self.rate = None
         self.bytes = 0
         self._lock = threading.Lock()
@@ -131,6 +132,7 @@ class AplaySink:
         proc, self.proc = self.proc, None
         if proc is None:
             return True
+        self.draining = proc                    # 排空期间 stop() 必须能打断它
         drained = True
         try:
             proc.stdin.close()
@@ -141,11 +143,18 @@ class AplaySink:
         except subprocess.TimeoutExpired:
             drained = False
             proc.kill()
+        finally:
+            if self.draining is not proc:          # stop() 在排空期间把它拿走了：没放完
+                drained = False
+            else:
+                self.draining = None
         return drained
 
     def stop(self):
-        """立即停止（打断）：不等尾音。"""
+        """立即停止（打断）：不等尾音，正在排空的那一段也立刻终止。"""
         proc, self.proc = self.proc, None
+        proc = proc or self.draining
+        self.draining = None
         if proc is None:
             return
         try:

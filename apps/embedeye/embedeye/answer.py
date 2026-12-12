@@ -37,7 +37,10 @@ class Answer:
 
 
 def _clean(s):
-    s = re.sub(r"[*`#>]+", "", s)
+    """去掉 Markdown 装饰，但不动 C 代码：*p、p->len、#include <stdio.h> 原样保留。"""
+    s = s.replace("**", "").replace("`", "")      # 只拆成对出现的加粗/行内代码
+    s = re.sub(r"#{1,6}\s+", "", s)                # 行首/行内标题标记，要求后面跟空格
+    s = re.sub(r"(?m)^\s*>\s?", "", s)              # 引用块
     return re.sub(r"[ \t]+", " ", s).strip()
 
 
@@ -47,13 +50,62 @@ def _split_block(title, text):
     return m.group(1).strip() if m else ""
 
 
-def _items(block):
+# 序号或圆点开头才算新的一条；“3.3V”这种小数不算
+MARKER = re.compile(r"^\s*(?:(?:\d+)[.、)）](?!\d)|[-•])\s*")
+
+
+def _split_semicolons(text):
+    """按分号切，但括号里的分号不切：for(;;) 必须保持完整。"""
+    parts, buf, depth = [], [], 0
+    for ch in text:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        if ch in "；;" and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _take(items):
     out = []
-    for line in re.split(r"(?m)^\s*(?:\d+[.、)）]|[-•])\s*|;\s*|；\s*|等[；;]?\s*$", block):
-        line = _clean(line)
-        if line and line not in ("等",):
-            out.append(line)
+    for item in items:
+        item = _clean(item)
+        if item and item not in ("等",):
+            out.append(item)
     return out
+
+
+def _split_causes(block):
+    """可能原因：既可能是分号分隔的一行，也可能是带序号的几行。"""
+    out = []
+    for line in block.split("\n"):
+        if not line.strip():
+            continue
+        m = MARKER.match(line)
+        out += _split_semicolons(line[m.end():] if m else line)
+    return _take(out)
+
+
+def _split_list(block, skip=""):
+    """检查步骤：只按序号切，续行并回上一条；整段没有序号时按行切。"""
+    lines = [line.rstrip() for line in block.split("\n") if line.strip() and _clean(line) != skip]
+    if not any(MARKER.match(line) for line in lines):
+        return _take(lines)
+    out = []
+    for line in lines:
+        m = MARKER.match(line)
+        if m:
+            out.append(line[m.end():])
+        elif out:
+            out[-1] += " " + line.strip()
+        else:
+            out.append(line.strip())
+    return _take(out)
 
 
 def build_messages(question, intent, focus, kb_snippets, history, has_image=True):
@@ -73,8 +125,8 @@ def parse(text):
     text = (text or "").strip()
     a = Answer(raw=text)
     a.conclusion = _clean(_split_block("结论", text))
-    a.causes = _items(_split_block("可能原因|原因", text))
-    a.steps = _items(_split_block("检查步骤|步骤|操作步骤|建议", text))
+    a.causes = _split_causes(_split_block("可能原因|原因", text))
+    a.steps = _split_list(_split_block("检查步骤|步骤|操作步骤|建议", text))
     a.oral = _clean(_split_block("口播", text))
     if not a.conclusion:                       # 退路：首个非空行当结论
         for line in text.split("\n"):
@@ -82,7 +134,7 @@ def parse(text):
                 a.conclusion = _clean(re.sub(r"^【[^】]*】", "", line))
                 break
     if not a.steps:
-        a.steps = _items(text)
+        a.steps = _split_list(text, skip=a.conclusion)
     if not a.oral:
         a.oral = a.conclusion
     if not a.causes:
