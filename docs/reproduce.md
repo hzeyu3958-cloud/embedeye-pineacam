@@ -6,6 +6,7 @@
 - **有板子**：接线、烧故障固件、采集 12 组照片和串口、跑三组对比。
 
 下面所有命令都在仓库根目录执行。仓库是 `https://github.com/hzeyu3958-cloud/embedeye-pineacam`。
+例外只有一处：抓串口的脚本用板上的 `maix` 库，要拷到板子上跑（见路线二第 5 步）。
 
 ---
 
@@ -125,13 +126,35 @@ answer.json    解析后的结论 / 原因 / 步骤 / 口播
 
 ### 2. 编译烧录故障固件
 
-步骤、CubeMX 配置、`FAULT_ID` 对照见 `firmware/README.md`。编译时用 `-DFAULT_ID=n` 切换：
+步骤、CubeMX 配置、`FAULT_ID` 对照见 `firmware/README.md`。**第一次用之前，先在 CubeMX 生成的
+Makefile 里改两处**（只改一次，否则下面切 `FAULT_ID` 的命令全部无效）：
+
+```make
+# 1. CubeMX 默认的 Makefile 不认 CFLAGS_EXTRA，命令行传进去会被悄悄丢掉，
+#    FAULT_ID 一直是 0，烧进去的是正常固件。先让它生效：
+CFLAGS += $(CFLAGS_EXTRA)
+
+# 2. 两个新增的源文件加进 C_SOURCES（CubeMX 只列了自己生成的文件）：
+C_SOURCES += Core/Src/faults.c \
+             Core/Src/oled_ssd1306.c
+```
+
+`CFLAGS += $(CFLAGS_EXTRA)` 要放在 Makefile 里 `CFLAGS = ...` 那几行**之后**（CubeMX 把它写在
+`Debug`/`Release` 配置块里），放前面会被后面的赋值覆盖。`Core/Inc` 本来就在 `C_INCLUDES` 里，
+头文件不用动。改完 `make` 一次，确认 12 个故障都能编过。
+
+之后每换一个故障：
 
 ```bash
-python tools/fw_compile_check.py --ids 3      # 不装 HAL 也能先编一遍，确认改对了
-make CFLAGS_EXTRA="-DFAULT_ID=0"              # 正常
+python tools/fw_compile_check.py --ids 3     # 先在电脑上编一遍（stub HAL），确认 FAULT_ID 写对了
+make clean                                   # 必须：make 只看文件时间戳，不 clean 会沿用上一个 FAULT_ID 的 .o
+make CFLAGS_EXTRA="-DFAULT_ID=3"             # 0 是正常固件（N01/N02），3 对应 F03
 st-flash write build/<工程名>.bin 0x08000000
 ```
+
+**怎么确认故障真的编进去了**：`make` 输出里每个 `.c` 的编译行都应带 `-DFAULT_ID=3`；烧完再看串口，
+F03 的启动日志里会出现 `oled addr=0x3D`，`FAULT_ID=0` 的固件没有这一行。`tools/fw_compile_check.py`
+只用假头文件检查语法和 `-Os` 下的优化行为，**它不产出可烧录的 bin**，不能代替这一步。
 
 ### 3. 部署 EmbedEye
 
@@ -149,23 +172,37 @@ st-flash write build/<工程名>.bin 0x08000000
 
 每个用例的流程都一样，只是 `FAULT_ID` 和接线动作不同：
 
-1. 按表格编译烧录 `FAULT_ID`。
-2. 按「额外动作」接好线，按一下复位键（接了 NRST 自动复位就不用按，说“帮我检查一下这块板”时它会自己复位）。
+1. 按表格编译烧录 `FAULT_ID`（换之前先 `make clean`，见上一节）。
+2. 按「额外动作」接好线，**手动按一下目标板的复位键**。自动复位只在说“帮我检查一下这块板”（体检）
+   时才触发，按用例问题提问**不会**重启板子——不手动复位，串口缓冲里还留着上一个用例的日志，
+   `serial.txt` 就是两套混在一起。
 3. 在 EmbedEye 里对着板子按 `case.yaml` 的问题提问一次。
 4. 把记录里的 `photo.jpg` 和 `serial.txt` 拷到 `testcases/<编号>/`。
 
 采集前记得关掉串口自动切速率（`ee_serial_auto_baud: false`），否则 F01 会被悄悄修好，
-C 组拿到的就不是乱码了。串口也可以直接用固定速率抓：
+C 组拿到的就不是乱码了。
+
+串口也可以用固定速率单独抓一份。脚本用的是板上的 `maix` 库，**要在板子上跑，不在电脑上**：
 
 ```bash
-python capture_serial.py --baud 115200 --seconds 8 --out serial.txt
+# 电脑上：把脚本拷到板子
+scp tools/capture_serial.py root@10.113.34.1:/root/
+
+# 板子上：按固定速率原样读 8 秒（默认 /dev/ttyS4、115200、引脚 A21/A22）
+ssh root@10.113.34.1 "python3 /root/capture_serial.py --seconds 8 --out /root/serial.txt"
+
+# 电脑上：拷回用例目录
+scp root@10.113.34.1:/root/serial.txt testcases/F01/serial.txt
 ```
+
+`--baud` 必须和这个用例的固件一致（F01 是 9600，其余默认 115200），脚本只按给的速率读，
+不做自动切换。
 
 | 用例 | FAULT_ID | 额外动作 |
 |---|---|---|
 | F01 | 1 | 无（固件把串口改成 9600） |
 | F02 | 2 | PB1 接 LED + 1k |
-| F03 | 3 | 接 OLED（模块地址 0x3D） |
+| F03 | 3 | 接 **0x3C** 的 OLED（固件把从机地址写错成 0x3D；接 0x3D 模块反而正常，故障就没了） |
 | F04 | 4 | PB0 接按键到 GND |
 | F05 | 5 | PB0 接按键到 GND |
 | F06 | 6 | 无（上电 3 秒后进 HardFault） |
@@ -250,7 +287,7 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
 4. 盲评没有打分，`eval/` 里没有结果。
 5. 自动复位和主动发现都没上真机：三极管接法（平时低、复位给高）、脉冲宽度、`[boot]` 后等 5 秒够不够、
    复查时相机多久才出图（`PHOTO_WAIT_S=3s`）、1.2 秒曝光够不够白平衡、主动播报会不会被环境噪音盖住，
-   都得实测再定。
+   都得实测再定。语音这一轮也有改动（提问前先停掉播报，免得被自己录进去），同样只在电脑端测过。
 
 这五件事没做完之前，仓库里能验证的只有电脑端流程：151 条测试、固件离线编译、知识库自测、回放逻辑。
 上真机先确认三件事：串口能读到数据、复位能让板子重启、体检结果和实物对得上。三件都通了再拍视频。
