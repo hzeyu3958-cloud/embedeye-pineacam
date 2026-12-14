@@ -1,4 +1,8 @@
 # EmbedEye 实验助教
+<img width="1440" height="797" alt="06fc0204f1ee3b03eeb45ec9231489e5" src="https://github.com/user-attachments/assets/c3e7d5d1-4d0f-449e-8719-418b1cacc2e3" />
+
+
+
 
 松果CAM（Sipeed MaixCAM2，MaixPy 4.12.6）上的实验助教：把开发板和代码放到镜头前，用嘴问一句，
 它看画面、读目标板串口、查本地知识库，当场给出结论、原因和检查步骤，还能把这次问答整理成学习笔记。
