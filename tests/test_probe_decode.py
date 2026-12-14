@@ -292,3 +292,21 @@ def test_measure_square_needs_edges():
     result = probe.measure_square(flat, synth.calibration())
     assert result["status"] == "not_checked"
     assert result["hz"] is None
+
+
+def test_signal_stats_finds_edges_without_calibration():
+    raw = blocks(baud=9600, count=1)[0]["raw"]
+    stats = probe.signal_stats(raw)
+    assert stats["samples"] == len(raw) * 8
+    assert stats["edges"] > 10
+    assert stats["level"] == "toggling"
+    assert 0.0 < stats["high_ratio"] < 1.0
+    assert abs(stats["min_run"] - 104) <= 2          # 9600 在 1 MS/s 下每位 104.17 点
+    assert "边沿" in probe.signal_text(stats)
+
+
+def test_signal_stats_constant_level():
+    high = probe.signal_stats(synth.constant_block(1)["raw"])
+    assert high["level"] == "constant_high" and high["edges"] == 0
+    assert "没波形" in probe.signal_text(high)
+    assert probe.signal_stats(b"")["level"] == "empty"

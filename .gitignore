@@ -7,4 +7,6 @@ pineacam-docs/
 .probe-demo*/
 .pytest-tmp/
 .pytest-run*/
+.pr*/
+.tmp/
 bench/

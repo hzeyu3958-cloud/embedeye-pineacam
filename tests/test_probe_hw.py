@@ -259,3 +259,40 @@ def test_runner_timeout_keeps_evidence_but_no_values(tmp_path):
     assert result["measurement"]["status"] in ("not_checked", "error")
     assert result["measurement"]["values"] == {}
     assert result["measurement"]["reason"] in ("timeout", "idle")
+
+
+def test_runner_captures_without_calibration_for_wiring_check(tmp_path):
+    """开关打开但没校准：照样采原始块做接线自检，但一个数值都不给。"""
+    device = probe_hw.FakeDevice(blocks=blocks(baud=9600))
+    runner = probe_hw.ProbeRunner(calibration_error="calibration_missing",
+                                  device_factory=lambda: device)
+    result = runner.measure()
+    assert result["measurement"]["status"] == "error"
+    assert result["measurement"]["reason"] == "calibration_missing"
+    assert result["measurement"]["values"] == {}
+    assert result["capture"]["status"] == "ok"
+    assert len(result["capture"]["blocks"]) == probe_hw.MAX_BLOCKS
+    assert result["stats"] and result["stats"][0]["edges"] > 0
+    assert "边沿" in result["stats"][0]["text"]
+    assert runner.waveform(result["capture"]["blocks"])
+
+
+def test_runner_disabled_does_not_capture(tmp_path):
+    def factory():
+        raise AssertionError("关闭时不该碰设备")
+
+    runner = probe_hw.ProbeRunner(calibration_error="disabled", device_factory=factory,
+                                  capture_enabled=False)
+    result = runner.measure()
+    assert result["capture"] is None
+    assert result["stats"] == []
+    assert result["measurement"]["reason"] == "disabled"
+
+
+def test_stats_flag_constant_levels(tmp_path):
+    runner = probe_hw.ProbeRunner(calibration_error="calibration_missing")
+    high = runner._stats([synth.constant_block(1)])
+    low = runner._stats([synth.constant_block(0)])
+    assert "一直高电平" in high[0]["text"]
+    assert "一直低电平" in low[0]["text"]
+    assert high[0]["edges"] == 0

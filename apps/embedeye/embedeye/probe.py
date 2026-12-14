@@ -239,6 +239,50 @@ def _text_quality(frames):
     return (ratio >= MIN_PRINTABLE and structural and not repetitive), ratio, repetitive
 
 
+# ---------------------------------------------------------------- 接线自检
+def signal_stats(raw, order=SPI_BIT_ORDER):
+    """不看校准也能说的三件事：采了几个点、有几个边沿、高低比例。
+
+    接线自检用：没有校准文件时至少能回答「这一路上到底有没有波形」。
+    它只描述现象（有/没有边沿、游程多长），不猜速率、不判断输入好坏。
+    """
+    bits = unpack_samples(raw or b"", order)
+    total = len(bits)
+    if not total:
+        return {"samples": 0, "edges": 0, "high_ratio": 0.0, "runs": 0,
+                "min_run": 0, "max_run": 0, "level": "empty"}
+    edges = _edges(bits)
+    runs, current = [], 1
+    for index in range(1, total):
+        if bits[index] == bits[index - 1]:
+            current += 1
+        else:
+            runs.append(current)
+            current = 1
+    runs.append(current)
+    if not edges:
+        level = "constant_high" if bits[0] else "constant_low"
+    else:
+        level = "toggling"
+    inner = runs[1:-1] if len(runs) > 2 else runs      # 首尾被块边界截断，别拿来报最短游程
+    return {"samples": total, "edges": len(edges),
+            "high_ratio": round(sum(bits) / float(total), 4),
+            "runs": len(runs), "min_run": min(inner), "max_run": max(inner), "level": level}
+
+
+def signal_text(stats):
+    """把 signal_stats 写成一句人话，给「未检查」时也能看懂线到底通不通。"""
+    stats = stats or {}
+    if not stats.get("samples"):
+        return "没有采到数据"
+    if stats.get("level") == "constant_high":
+        return "一直高电平，没有边沿：这一路没波形"
+    if stats.get("level") == "constant_low":
+        return "一直低电平，没有边沿：这一路没波形（或一直按住/被拉低）"
+    return ("%d 个边沿，高电平 %.0f%%，最短游程 %d 点、最长 %d 点"
+            % (stats["edges"], stats["high_ratio"] * 100, stats["min_run"], stats["max_run"]))
+
+
 # ---------------------------------------------------------------- 单块
 def _block_fields(block):
     """块可以是一段原始 bytes，也可以是带编号/时间/错误的结构；两种都接受。"""
@@ -291,7 +335,7 @@ def analyze_uart_block(block, calibration, candidates=DEFAULT_CANDIDATES):
               "message": "", "candidate": None, "baud_bd": None, "samples_per_bit": None,
               "valid_frames": 0, "bad_frames": 0, "truncated_frames": 0,
               "residual_bits": None, "samples": 0, "edges": 0, "printable_ratio": None,
-              "chain_ratio": None}
+              "chain_ratio": None, "frames": b""}
 
     def fail(status, reason, extra=""):
         result.update(status=status, reason=reason, message=_message(reason, extra))
@@ -351,7 +395,7 @@ def analyze_uart_block(block, calibration, candidates=DEFAULT_CANDIDATES):
         detail = {"candidate": candidate, "baud_bd": rate / spb, "samples_per_bit": spb,
                   "valid_frames": len(frames), "bad_frames": bad,
                   "truncated_frames": truncated, "residual_bits": residual,
-                  "printable_ratio": ratio, "chain_ratio": chain}
+                  "printable_ratio": ratio, "chain_ratio": chain, "frames": bytes(frames)}
         bad_ratio = bad / float(len(frames) + bad) if (frames or bad) else 0.0
         if not frames and bad:
             failures.append((candidate, "bad_stop_bits", bad))
@@ -379,7 +423,7 @@ def analyze_uart_block(block, calibration, candidates=DEFAULT_CANDIDATES):
     result.update({key: best[key] for key in
                    ("candidate", "baud_bd", "samples_per_bit", "valid_frames",
                     "bad_frames", "truncated_frames", "residual_bits", "printable_ratio",
-                    "chain_ratio")})
+                    "chain_ratio", "frames")})
     return result
 
 
@@ -631,6 +675,22 @@ def waveform_runs(raw, calibration, max_runs=440):
         glitch = any(item[0] != main[0] and item[1] < main[1] for item in chunk)
         out.append((int(main[0]), int(sum(item[1] for item in chunk)), bool(glitch)))
     return out
+
+
+def preview_text(frames, limit=64):
+    """把解出的字节变成能直接看的文本，不可打印字符写成 ·。
+
+    只给界面上的「逻辑分析仪」页用：不写进记录、不发给模型——原始位流能还原串口内容。
+    """
+    data = bytes(frames or b"")
+    if not data:
+        return ""
+    text = data.decode("utf-8", "replace")
+    text = text.replace("\ufffd", "·")            # 半截 UTF-8 也是「看不懂」，别显示成菱形
+    cleaned = "".join(ch if (ch.isprintable() or ch in "\r\n\t") else "·" for ch in text)
+    cleaned = cleaned.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:limit]
 
 
 # ---------------------------------------------------------------- 台架核验（校准工具用）

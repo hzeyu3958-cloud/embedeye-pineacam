@@ -336,9 +336,11 @@ class ProbeRunner:
 
     def __init__(self, calibration=None, calibration_error="", device_factory=None,
                  block_bytes=None, max_blocks=MAX_BLOCKS, budget_s=BUDGET_S,
-                 clock=time.monotonic, board="", software=""):
+                 clock=time.monotonic, board="", software="", capture_enabled=True):
         self.calibration = calibration if calibration is not None else {}
         self.calibration_error = calibration_error
+        # 开关打开但没校准：仍可采原始块做「接线自检」，只是不给任何数值
+        self.capture_enabled = bool(capture_enabled)
         self.device_factory = device_factory or self._default_device
         self.block_bytes = int(block_bytes or (self.calibration.get("block_bytes") or BLOCK_BYTES))
         self.max_blocks = int(max_blocks)
@@ -350,7 +352,8 @@ class ProbeRunner:
     def from_config(cls, cfg, device_factory=None):
         """按配置构造；没开开关就直接给一个「不可用」的 runner，不碰硬件也不读文件。"""
         if not cfg.get("ee_probe_enabled"):
-            return cls(calibration_error="disabled", device_factory=device_factory)
+            return cls(calibration_error="disabled", device_factory=device_factory,
+                       capture_enabled=False)
         try:
             calibration = load_calibration(cfg.get("ee_probe_calibration") or "")
             verify_calibration(calibration, board=cfg.get("ee_probe_board", ""),
@@ -380,29 +383,54 @@ class ProbeRunner:
         return out
 
     def measure(self, cancel=None, on_stage=None, receiver_info=None):
-        """跑一次完整测量，返回 {capture, measurement, summary, calibration}。"""
-        if not self.enabled:
+        """跑一次完整测量，返回 {capture, measurement, summary, calibration, stats}。
+
+        开关打开但没有校准：照样采原始块（接线自检），但不解码、不给任何数值。
+        开关关闭：一个引脚都不碰。
+        """
+        result = {"capture": None, "calibration": self.calibration, "stats": [],
+                  "measurement": None, "summary": None}
+        if not self.capture_enabled:
             measurement = self.unavailable_measurement()
-            return {"capture": None, "calibration": self.calibration,
-                    "measurement": measurement,
-                    "summary": probe.summarize_probe(measurement, receiver_info)}
+            result.update(measurement=measurement,
+                          summary=probe.summarize_probe(measurement, receiver_info))
+            return result
         session = CaptureSession(self.device_factory(), block_bytes=self.block_bytes,
                                  max_blocks=self.max_blocks, budget_s=self.budget_s,
                                  cancel=cancel, clock=self.clock, on_stage=on_stage)
         capture = session.run()
         blocks = capture.get("blocks") or []
-        measurement = probe.measure_uart(blocks, self.calibration)
-        if capture["status"] == "cancelled":
-            measurement = self._as_failure(measurement, "cancelled")
-        elif capture["status"] in ("timeout", "error") and measurement.get("status") != "ok":
-            measurement = self._as_failure(measurement, capture.get("reason") or "device_error")
-        measurement["capture"] = {"status": capture["status"], "reason": capture.get("reason", ""),
+        result["stats"] = self._stats(blocks)
+        if not self.enabled:
+            measurement = self.unavailable_measurement()
+        else:
+            measurement = probe.measure_uart(blocks, self.calibration)
+            if capture["status"] == "cancelled":
+                measurement = self._as_failure(measurement, "cancelled")
+            elif capture["status"] in ("timeout", "error") and measurement.get("status") != "ok":
+                measurement = self._as_failure(measurement, capture.get("reason") or "device_error")
+        measurement["capture"] = {"status": capture["status"],
+                                  "reason": capture.get("reason", ""),
                                   "elapsed_s": capture.get("elapsed_s", 0.0),
                                   "transfers": capture.get("transfers", 0),
                                   "blocks": len(blocks)}
-        return {"capture": capture, "calibration": self.calibration,
-                "measurement": measurement,
-                "summary": probe.summarize_probe(measurement, receiver_info)}
+        result.update(capture=capture, measurement=measurement,
+                      summary=probe.summarize_probe(measurement, receiver_info))
+        return result
+
+    def _stats(self, blocks):
+        """逐块的接线自检：多少个点、多少边沿、高低比例（不看校准）。"""
+        order = (self.calibration or {}).get("spi_bit_order") or probe.SPI_BIT_ORDER
+        out = []
+        for block in blocks or ():
+            if block.get("error") or not block.get("raw"):
+                out.append({"index": block.get("index"), "samples": 0, "edges": 0,
+                            "text": "这块没读到数据（%s）" % (block.get("error") or "空读")})
+                continue
+            stats = probe.signal_stats(block["raw"], order)
+            out.append(dict(stats, index=block.get("index"),
+                            text=probe.signal_text(stats)))
+        return out
 
     @staticmethod
     def _as_failure(measurement, reason):

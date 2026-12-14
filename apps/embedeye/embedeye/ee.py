@@ -83,6 +83,9 @@ class EmbedEyeApp:
         self.probe_calibration = {}
         self.probe_saved = None
         self.probe_dir = ""
+        self.probe_kind = "scope"      # scope=示波器（波形页）/ logic=逻辑分析仪（解码页）
+        self.probe_blocks = []         # 逐块解码统计，逻辑分析仪页用
+        self.probe_stats = []          # 逐块接线自检（不看校准：边沿/高低比例/游程）
         self.asr = SpeechRecognizer(auto_disable_ai_isp=bool(self.cfg.get("ee_auto_ai_isp", True)))
         self.asr.start()
 
@@ -144,13 +147,16 @@ class EmbedEyeApp:
         self.btn_main = Button("main", gap, bar_y + 12, self.btn_notes.x - 2 * gap, 60, "提问")
         self.chip_row_y = bar_y - CHIP_H
         self.btn_probe = None
-        slots = len(CHIPS) + (1 if self.probe is not None else 0)
+        self.btn_logic = None
+        tools = 2 if self.probe is not None else 0
+        slots = len(CHIPS) + tools
         cw = (w - gap * (slots + 1)) // slots
         self.chips = [Button("chip:%d" % i, gap + i * (cw + gap), self.chip_row_y + 9, cw, 40, label)
                       for i, (label, _) in enumerate(CHIPS)]
-        if self.probe is not None:                  # 探针单独一个按钮，不混进快捷提问
-            self.btn_probe = Button("probe", gap + len(CHIPS) * (cw + gap),
-                                    self.chip_row_y + 9, cw, 40, "测串口")
+        if self.probe is not None:                  # 工具单独两个按钮，不混进快捷提问
+            x = gap + len(CHIPS) * (cw + gap)
+            self.btn_probe = Button("probe", x, self.chip_row_y + 9, cw, 40, "示波器")
+            self.btn_logic = Button("logic", x + cw + gap, self.chip_row_y + 9, cw, 40, "逻辑分析仪")
         # 取景区：页眉之下、提示区之上
         self.area = (0, HEADER_H, w, self.chip_row_y - NOTICE_H - HEADER_H)
         self.page_btn = Button("page", 0, HEADER_H, w, bar_y - HEADER_H, "")
@@ -326,7 +332,8 @@ class EmbedEyeApp:
                 if probe_mod.is_probe_request(self.question):
                     self._clear_probe_result()
                     self.answer, self.error = None, ""
-                    self._probe_job(job, True, self.question)
+                    self.probe_kind = "logic" if "逻辑" in self.question else "scope"
+                    self._probe_job(job, True, self.question, self.probe_kind)
                     return
             else:
                 self.question = preset
@@ -380,6 +387,8 @@ class EmbedEyeApp:
         self.probe_summary = None
         self.probe_wave = []
         self.probe_calibration = {}
+        self.probe_blocks = []
+        self.probe_stats = []
         self.probe_saved = None
         self.probe_dir = ""
 
@@ -389,24 +398,28 @@ class EmbedEyeApp:
         if runner is None:
             return ""
         if not runner.enabled:
-            return "测串口不可用：%s" % probe_mod.reason_text(runner.calibration_error)
+            return "示波器/逻辑分析仪不可用：%s" % probe_mod.reason_text(
+                runner.calibration_error)
         return ""
 
-    def on_probe(self):
-        """点「测串口」：本地任务，不拍照、不需要模型密钥。"""
+    def on_probe(self, kind="scope"):
+        """点「示波器」/「逻辑分析仪」：同一次采集，两个页面。本地任务，不要密钥。"""
         if self.probe is None or self.busy or self.state == "listen":
             return
         question = "测一下串口波特率"
         self.stop_announce()
         self.close_camera()                    # 采集期间不再读帧，少一份负载
         self._clear_probe_result()
+        self.probe_kind = "logic" if kind == "logic" else "scope"
         self.answer, self.error = None, ""
         self.question = question
         self.state, self.status, self.page = "think", "采集中…", 0
         self.start_worker(self._probe_job, False, question)
 
-    def _probe_job(self, job, explain, question="测一下串口波特率"):
+    def _probe_job(self, job, explain, question="测一下串口波特率", kind=None):
         """采集 → 解码 → 存档 →（可选）请模型解释。用 job 判断自己是否已经过期。"""
+        if kind in ("scope", "logic"):
+            self.probe_kind = kind
         runner = self.probe
         try:
             if runner is None:
@@ -424,6 +437,9 @@ class EmbedEyeApp:
             blocks = (result.get("capture") or {}).get("blocks") or []
             self.probe_wave = runner.waveform(
                 blocks, used=(self.probe_measure or {}).get("used_blocks"))
+            self.probe_stats = result.get("stats") or []
+            self.probe_blocks = [probe_mod.analyze_uart_block(block, self.probe_calibration)
+                                 for block in blocks]
             self.probe_saved = self._save_probe_record(question, result)
             self.state, self.page, self.status = "answer", 0, "完成"
             measurement = self.probe_measure or {}
@@ -819,6 +835,7 @@ class EmbedEyeApp:
                 ui.button(chip, color=(58, 70, 92))
             if self.btn_probe is not None:
                 ui.button(self.btn_probe, color=(96, 78, 40))
+                ui.button(self.btn_logic, color=(66, 74, 96))
         self.draw_bar("结束" if listening else "提问", AMBER if listening else ACCENT, notes=not listening)
         ui.show()                                   # 画布推到屏幕（漏掉这一行就是黑屏）
 
@@ -836,7 +853,7 @@ class EmbedEyeApp:
         elif self.probe is not None:
             # 探针是可用的：把接线说清楚，学生不会去接 B18/B20/B21
             ui.paragraph(12, y, self.w - 24,
-                         "测串口：点「测串口」。接线 PA9 经 1 kΩ → B19，两边共地，只用 3.3 V；"
+                         "示波器／逻辑分析仪：接线 PA9 经 1 kΩ → B19，两边共地，只用 3.3 V；"
                          "B18/B20/B21 是相机输出脚，别接。", MUTED, 0.7)
         else:
             ui.paragraph(12, y, self.w - 24, "点「提问」说出问题，说完停顿一下自动结束；或点下面的快捷提问。", MUTED, 0.78)
@@ -872,6 +889,9 @@ class EmbedEyeApp:
         else:
             items += [("未检查", AMBER, 0.8),
                       (summary.get("message") or "证据不足，这次不给数值", FG, 0.9)]
+        if self.probe_stats:
+            first = self.probe_stats[0]
+            items += [("接线自检", AMBER, 0.72), (first.get("text", ""), FG, 0.8)]
         if receiver.get("known") and receiver.get("ok"):
             text = "%d Bd%s" % (receiver["baud"], "（自动切换过）" if receiver.get("switched") else "")
             if summary.get("match") is True:
@@ -903,8 +923,8 @@ class EmbedEyeApp:
                 items.append((name, AMBER, 0.72))
                 items += [(line.strip(" •-\t"), FG, 0.82) for line in body.split("\n") if line.strip(" •-\t")]
             return items
-        if self.probe_summary is not None:          # 测串口：本地测量卡片，不是模型回答
-            return self.probe_items()
+        if self.probe_summary is not None:          # 探针：本地测量卡片，不是模型回答
+            return self.logic_items() if self.probe_kind == "logic" else self.probe_items()
         if self.busy and self.answer is None and not self.error:
             items = []
             if self.question:
@@ -988,9 +1008,11 @@ class EmbedEyeApp:
         """波形的横轴说明：覆盖时长、每位宽、校准采样率都由实测值算，不写常数。"""
         runs = self.probe_wave or []
         rate = probe_mod.sample_rate_of(self.probe_calibration)
-        if not runs or not rate:
+        if not runs:
             return "没有波形：这次没采到可用数据"
         total = sum(item[1] for item in runs)
+        if not rate:
+            return "未校准：只画形状，横轴不能标时间（共 %d 点）" % total
         span_ms = 1000.0 * total / rate
         text = "横轴 0–%.2f ms · 覆盖 %.2f ms · 校准 %.3f MS/s" % (span_ms, span_ms, rate / 1e6)
         values = (self.probe_summary or {}).get("values") or {}
@@ -1023,22 +1045,11 @@ class EmbedEyeApp:
             previous = level
             position += samples
 
-    def draw_probe_card(self, main_label="再问", color=ACCENT):
-        ui = self.ui
-        ui.clear()
-        summary = self.probe_summary or {}
-        ok = summary.get("status") == "ok"
-        self.header("串口测速 · " + ("本地实测" if ok else "未检查"),
-                    ACCENT if ok else AMBER)
-        x, w = 8, self.w - 16
-        wave_h = int(min(126, self.h * 0.2))
-        top = HEADER_H + 4
-        self.draw_waveform(x, top, w, wave_h)
-        ui.text(x + 2, top + wave_h + 3, self.wave_caption(), MUTED, 0.6)
-        text_top = top + wave_h + 26
-        height = self.h - ui.BAR_H - 24 - text_top
+    def _draw_paged(self, items, top, height):
+        """把条目按行宽折行、按高度分页，画当前页；返回总页数。"""
+        ui, x, w = self.ui, 8, self.w - 16
         pages, lines, used = [], [], 0
-        for text, color_, scale in self.result_items():
+        for text, color_, scale in items:
             for line in ui.wrap(text, w - 4, scale):
                 line_h = int(22 * scale) + 7
                 if used + line_h > height and lines:
@@ -1048,12 +1059,102 @@ class EmbedEyeApp:
                 used += line_h
         pages.append(lines)
         self.page = max(0, min(self.page, len(pages) - 1))
-        y = text_top
+        y = top
         for line, color_, scale in pages[self.page]:
             ui.text(x, y, line, color_, scale)
             y += int(22 * scale) + 7
-        foot = f"第 {self.page + 1}/{len(pages)} 页 · 点文字翻页" if len(pages) > 1 else "点文字翻页"
+        foot = (f"第 {self.page + 1}/{len(pages)} 页 · 点文字翻页" if len(pages) > 1
+                else "点文字翻页")
         ui.text(12, self.h - ui.BAR_H - 20, foot, MUTED, 0.65)
+        return len(pages)
+
+    def draw_probe_card(self, main_label="再问", color=ACCENT):
+        ui = self.ui
+        ui.clear()
+        summary = self.probe_summary or {}
+        ok = summary.get("status") == "ok"
+        self.header("示波器 · " + ("本地实测" if ok else "未检查"),
+                    ACCENT if ok else AMBER)
+        x, w = 8, self.w - 16
+        wave_h = int(min(126, self.h * 0.2))
+        top = HEADER_H + 4
+        self.draw_waveform(x, top, w, wave_h)
+        ui.text(x + 2, top + wave_h + 3, self.wave_caption(), MUTED, 0.6)
+        text_top = top + wave_h + 26
+        self._draw_paged(self.result_items(), text_top,
+                         self.h - ui.BAR_H - 24 - text_top)
+        self.draw_bar(main_label, color, notes=True)
+        ui.show()
+
+    def logic_items(self):
+        """逻辑分析仪页：这一路采了多少、每块解出几帧、解出的字节长什么样。"""
+        summary = self.probe_summary or {}
+        values = summary.get("values") or {}
+        calibration = self.probe_calibration or {}
+        rate = probe_mod.sample_rate_of(calibration)
+        samples = sum(int(block.get("samples") or 0) for block in self.probe_blocks)
+        items = [("单路数字输入 B19 ← PA9，3.3 V，8-N-1", MUTED, 0.72)]
+        if summary.get("source") == "synthetic":
+            items.append(("模拟数据：合成样本，不是硬件实测", AMBER, 0.78))
+        if rate:
+            items.append(("采样 %.3f MS/s（校准 %s）· %.1f ms · %d 点"
+                          % (rate / 1e6, calibration.get("id", "?"),
+                             1000.0 * samples / rate, samples), FG, 0.8))
+        else:
+            items.append(("没有可用校准：只显示采样块，不给数值和位宽", AMBER, 0.8))
+        for position, block in enumerate(self.probe_blocks):
+            index = block.get("index")
+            selfcheck = (self.probe_stats[position]
+                         if position < len(self.probe_stats) else {})
+            line = "块 %s：%s" % (index, selfcheck.get("text", "—"))
+            if block.get("status") == "ok":
+                line += " · %d 帧好/%d 帧坏 · 位宽 %.2f 点" % (
+                    block["valid_frames"], block["bad_frames"],
+                    block["samples_per_bit"] or 0.0)
+                items.append((line, FG, 0.72))
+            else:
+                items.append((line, MUTED, 0.72))
+        decoded = [(block.get("index"), probe_mod.preview_text(block.get("frames"), 96))
+                   for block in self.probe_blocks if block.get("frames")]
+        if decoded:
+            items.append(("解出的字节（本地显示，不上传模型、不入记录）", AMBER, 0.72))
+            for index, text in decoded[:2]:
+                items.append(("块 %s：%s" % (index, text), FG, 0.72))
+        if summary.get("status") == "ok":
+            items.append(("发送实测 %.1f Bd（每位 %.3f µs）"
+                          % (values.get("baud_bd", 0.0), values.get("bit_us", 0.0)), ACCENT, 0.9))
+        else:
+            items.append(("未检查：%s" % (summary.get("message") or "证据不足"), AMBER, 0.85))
+        receiver = summary.get("receiver") or {}
+        if receiver.get("known") and receiver.get("ok"):
+            items.append(("接收配置 %d Bd%s" % (receiver["baud"],
+                                            "（自动切换过）" if receiver.get("switched") else ""),
+                          FG, 0.8))
+        else:
+            items.append(("接收配置未知（串口没读到内容）", MUTED, 0.8))
+        items.append(("多路解码、PWM、ADC 没有接入：这一版只有一路数字输入。", MUTED, 0.7))
+        if self.probe_saved is False:
+            items.append(("未保存：记录写盘失败，这次结果不能回放", RED, 0.8))
+        elif self.probe_saved:
+            items.append(("已存档：" + self.probe_dir.replace(
+                "/maixapp/apps/embedeye/data/", ""), MUTED, 0.62))
+        return items
+
+    def draw_logic_card(self, main_label="再问", color=ACCENT):
+        """逻辑分析仪页：上面一条缩略波形，下面逐块统计和解出的字节。"""
+        ui = self.ui
+        ui.clear()
+        summary = self.probe_summary or {}
+        ok = summary.get("status") == "ok"
+        self.header("逻辑分析仪 · 单路", ACCENT if ok else AMBER)
+        x, w = 8, self.w - 16
+        strip_h = int(min(76, self.h * 0.13))
+        top = HEADER_H + 4
+        self.draw_waveform(x, top, w, strip_h)
+        ui.text(x + 2, top + strip_h + 2, self.wave_caption(), MUTED, 0.58)
+        text_top = top + strip_h + 22
+        self._draw_paged(self.logic_items(), text_top,
+                         self.h - ui.BAR_H - 24 - text_top)
         self.draw_bar(main_label, color, notes=True)
         ui.show()
 
@@ -1172,7 +1273,7 @@ class EmbedEyeApp:
             if self.state == "preview":
                 ui.buttons = [self.btn_main, self.btn_notes, self.btn_exit] + self.chips
                 if self.btn_probe is not None:
-                    ui.buttons.append(self.btn_probe)
+                    ui.buttons.extend([self.btn_probe, self.btn_logic])
             elif self.state == "listen":
                 ui.buttons = [self.btn_main, self.btn_exit]
             else:
@@ -1185,7 +1286,9 @@ class EmbedEyeApp:
             if bid == "main":
                 self.on_main()
             elif bid == "probe":
-                self.on_probe()
+                self.on_probe("scope")
+            elif bid == "logic":
+                self.on_probe("logic")
             elif bid == "notes":
                 self.on_notes()
             elif bid == "page":
@@ -1227,12 +1330,17 @@ class EmbedEyeApp:
                         if time.monotonic() - self.done_at >= AUTO_RETURN_S:
                             self.to_preview()
                             continue
-                    fingerprint = (self.page, self.error, id(self.answer), len(self.session.turns))
+                    fingerprint = (self.page, self.error, id(self.answer),
+                                   len(self.session.turns), self.probe_kind)
                     if fingerprint != shown:
                         shown = fingerprint
                         if self.probe_summary is not None:
                             ok = self.probe_summary.get("status") == "ok"
-                            self.draw_probe_card("再问", ACCENT if ok else AMBER)
+                            color = ACCENT if ok else AMBER
+                            if self.probe_kind == "logic":
+                                self.draw_logic_card("再问", color)
+                            else:
+                                self.draw_probe_card("再问", color)
                         else:
                             self.draw_result("再问", RED if self.error else ACCENT, notes=True)
             elif self.state == "notes":

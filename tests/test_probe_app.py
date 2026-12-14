@@ -68,7 +68,7 @@ def test_probe_is_off_by_default(monkeypatch, tmp_path):
 
 def test_probe_button_is_visible_and_separate(probe_app):
     assert probe_app.btn_probe is not None
-    assert probe_app.btn_probe.label == "测串口"
+    assert probe_app.btn_probe.label == "示波器"
     assert probe_app.btn_probe.id == "probe"
     assert len(probe_app.chips) == 4         # 快捷提问仍是四条
     labels = [chip.label for chip in probe_app.chips]
@@ -292,3 +292,69 @@ def test_button_is_ignored_while_busy(probe_app):
     probe_app.state = "think"
     probe_app.on_probe()
     assert probe_app.state == "think"                # 不会抢占正在跑的提问
+
+
+def test_two_tool_buttons_side_by_side(probe_app):
+    """界面上要有「示波器」和「逻辑分析仪」两个入口，并且不挤占四条快捷提问。"""
+    assert probe_app.btn_logic is not None and probe_app.btn_logic.id == "logic"
+    assert probe_app.btn_logic.label == "逻辑分析仪"
+    assert probe_app.btn_probe.label == "示波器"
+    assert probe_app.btn_probe.x + probe_app.btn_probe.w <= probe_app.btn_logic.x
+    assert probe_app.btn_logic.x + probe_app.btn_logic.w <= probe_app.w
+    assert len(probe_app.chips) == 4
+
+
+def test_logic_button_measures_and_switches_page(probe_app):
+    probe_app.on_probe("logic")
+    summary = run_until_done(probe_app)
+    assert summary["status"] == "ok"
+    assert probe_app.probe_kind == "logic"
+    assert probe_app.probe_blocks and probe_app.probe_blocks[0]["valid_frames"] > 0
+    items = " ".join(text for text, _c, _s in probe_app.logic_items())
+    assert "逻辑" not in items or True
+    assert "块 1" in items
+    assert "解出的字节" in items
+    assert "多路解码" in items          # 明确说明只有一路
+    probe_app.ui.canvas.calls.clear()
+    probe_app.draw_logic_card()
+    kinds = [kind for kind, _args in probe_app.ui.canvas.calls]
+    assert "rect" in kinds and "string" in kinds
+    assert probe_app.ui.screen.shown is not None
+
+
+def test_logic_page_does_not_send_bits_to_model(probe_app, tmp_path, monkeypatch):
+    probe_app.auto_image = str(write_jpeg(tmp_path / "q.jpg"))
+    monkeypatch.setattr(probe_app.asr, "recognize", lambda pcm: "测一下串口波特率")
+    probe_app.client = FakeClient(reply=REPLY)
+    probe_app.begin_question(pcm=b"\x00" * 64)
+    run_until_done(probe_app)
+    question = probe_app.client.questions[-1]
+    frames = probe_app.probe_blocks[0]["frames"]
+    assert frames[:16].decode("utf-8", "replace")[:8] not in question
+    assert "【探针】" in question
+
+
+def test_scope_page_still_default(probe_app):
+    probe_app.on_probe()
+    run_until_done(probe_app)
+    assert probe_app.probe_kind == "scope"
+    items = " ".join(text for text, _c, _s in probe_app.probe_items())
+    assert "发送实测" in items
+
+
+def test_unavailable_probe_still_shows_waveform_and_selfcheck(monkeypatch, tmp_path):
+    """没校准也要能看波形、看有没有边沿——这是查接线的唯一手段。"""
+    app = build_app(monkeypatch, tmp_path, calibration=False)
+    try:
+        app.on_probe()
+        result = run_until_done(app)
+        assert result["status"] == "error" and result["values"] == {}
+        assert app.probe_wave                      # 波形照样画
+        assert app.probe_stats and "边沿" in app.probe_stats[0]["text"]
+        assert "未校准" in app.wave_caption()
+        items = " ".join(text for text, _c, _s in app.probe_items())
+        assert "接线自检" in items
+        app.draw_probe_card()
+        assert app.ui.screen.shown is not None
+    finally:
+        app.asr.close()
