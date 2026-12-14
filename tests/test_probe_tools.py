@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from embedeye import probe_hw
-from probe_support import synth, square_wave
+from probe_support import synth, square_wave, square_wave_jitter
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -206,3 +206,34 @@ def test_bench_needs_wiring(tool, no_hardware):
     with pytest.raises(SystemExit) as info:
         tool.main(["bench", "--lengths", "48"])
     assert info.value.code == 2
+
+
+def test_calibrate_signs_known_square_source(tool, monkeypatch, tmp_path, capsys):
+    device = probe_hw.FakeDevice(blocks=square_wave(freq=1000.0))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    out = str(tmp_path / "cal")
+    assert tool.main(["calibrate", "--loopback", "--square-hz", "1000",
+                      "--square-calibration", "--time-order-verified", "--out", out]) == 0
+    assert "逐周期等长" in capsys.readouterr().out
+    calibration = json.loads((Path(out) / "calibration.json").read_text(encoding="utf-8"))
+    assert calibration["source"] == "known_square"
+    assert calibration["verified"] is True and calibration["time_order_verified"] is True
+    assert "逐周期等长" in calibration["note"]
+    probe_hw.verify_calibration(calibration)      # 应用侧能接受
+
+
+def test_calibrate_square_needs_wiring_proof(tool, monkeypatch, tmp_path, capsys):
+    device = probe_hw.FakeDevice(blocks=square_wave(freq=1000.0))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    assert tool.main(["calibrate", "--external", "--square-hz", "1000",
+                      "--square-calibration", "--out", str(tmp_path / "cal")]) == 1
+    assert "time-order-verified" in capsys.readouterr().out
+
+
+def test_calibrate_rejects_nonuniform_square(tool, monkeypatch, tmp_path, capsys):
+    device = probe_hw.FakeDevice(blocks=square_wave_jitter())
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    assert tool.main(["calibrate", "--external", "--square-hz", "1000",
+                      "--square-calibration", "--time-order-verified",
+                      "--out", str(tmp_path / "cal")]) == 1
+    assert "不一样长" in capsys.readouterr().out

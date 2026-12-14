@@ -121,7 +121,8 @@ def verify_calibration(calibration, board="", software="", require_hardware=True
     if status != "ok":
         raise ProbeError(reason, message)
     if require_hardware:
-        if calibration.get("source") != "hardware":
+        # 两种能签花的来源：独立仪器实测 SCK，或 F103 晶振驱动的已知方波（逐周期等长已核验）
+        if calibration.get("source") not in ("hardware", "known_square"):
             raise ProbeError("calibration_synthetic", "模拟校准不能用于真机测量")
         if not calibration.get("verified"):
             raise ProbeError("calibration_unverified", "校准未核验：缺独立时基或参考方波证据")
@@ -137,24 +138,38 @@ def verify_calibration(calibration, board="", software="", require_hardware=True
 
 
 # ---------------------------------------------------------------- 设备
+def unsafe_block_bytes(length):
+    """这块板子上哪些长度会让内核崩（None=安全）；2026-12-14 实测结论。"""
+    size = int(length)
+    if size > SAFE_BLOCK_BYTES:
+        return ("%d B 超过已验证上限 %d B：8192 B 会让板子直接崩溃重启"
+                % (size, SAFE_BLOCK_BYTES))
+    if size > 50 and size % 4:
+        return ("%d B 大于 50 且不是 4 的倍数：51/54 B 会让板子直接崩溃重启" % size)
+    return None
+
+
 class RealSpi:
     """真机 SPI2：主机、模式 0、8 位、等长全双工，每块一次 write_read。"""
 
-    def __init__(self, spi_id=SPI_ID, freq=SPI_FREQ_HZ, pins=SPI_PINS, block_bytes=BLOCK_BYTES):
+    def __init__(self, spi_id=SPI_ID, freq=SPI_FREQ_HZ, pins=SPI_PINS,
+                 block_bytes=BLOCK_BYTES, allow_unsafe=False):
         self.spi_id = int(spi_id)
         self.freq = int(freq)
         self.pins = [tuple(pin) for pin in (pins or ())]
         self.block_bytes = int(block_bytes)
+        self.allow_unsafe = bool(allow_unsafe)
         self.dev = None
         self.tx = b""
 
     def open(self):
         from maix import pinmap, spi            # 只有真机才走到这里
-        if self.block_bytes % 4 or self.block_bytes > SAFE_BLOCK_BYTES:
-            # 2026-12-14 实测（maixcam2 / MaixPy 4.12.6 / 1 MHz）：>50 且不是 4 的倍数的
-            # 长度（51、54）和 8192 会让内核直接崩，4096 稳定。这里只提示，不替调用方改长度。
-            log.warning("块长 %d 有风险：这块板子上建议用 4 的倍数且不超过 %d",
-                        self.block_bytes, SAFE_BLOCK_BYTES)
+        danger = unsafe_block_bytes(self.block_bytes)
+        if danger and not self.allow_unsafe:
+            # 真机实测：51/54/8192 会把内核打挂。默认直接拒绝，只有 bench --allow-unsafe 才放行。
+            raise ProbeError("unsafe_block_length", danger)
+        if danger:
+            log.warning("已跳过长度安全检查：%s", danger)
         for pin, func in self.pins:
             try:
                 code = pinmap.set_pin_function(pin, func)
@@ -405,10 +420,9 @@ class ProbeRunner:
             measurement = self.unavailable_measurement()
         else:
             measurement = probe.measure_uart(blocks, self.calibration)
-            if capture["status"] == "cancelled":
-                measurement = self._as_failure(measurement, "cancelled")
-            elif capture["status"] in ("timeout", "error") and measurement.get("status") != "ok":
-                measurement = self._as_failure(measurement, capture.get("reason") or "device_error")
+        if capture["status"] in ("cancelled", "timeout", "error") \
+                and measurement.get("status") != "ok":
+            measurement = self._as_failure(measurement, capture.get("reason") or "device_error")
         measurement["capture"] = {"status": capture["status"],
                                   "reason": capture.get("reason", ""),
                                   "elapsed_s": capture.get("elapsed_s", 0.0),

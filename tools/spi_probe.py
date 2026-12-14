@@ -139,7 +139,8 @@ def cmd_simulate(args, out=print):
 
 # ---------------------------------------------------------------- capture
 def _device(args):
-    return probe_hw.RealSpi(freq=int(args.freq), block_bytes=int(args.block_bytes))
+    return probe_hw.RealSpi(freq=int(args.freq), block_bytes=int(args.block_bytes),
+                            allow_unsafe=bool(getattr(args, "allow_unsafe", False)))
 
 
 def _capture(args, calibration):
@@ -221,8 +222,10 @@ def cmd_calibrate(args, out=print):
 
     measured = float(args.reference_hz or 0)
     evidence = []
+    source = "hardware"
+    note = "独立仪器实测 SCK"
     if args.square_hz:
-        # 已知方波初筛：一个周期占多少个采样点 × 已知频率 = 实测采样率
+        # 已知方波：周期(采样点数) × 已知频率 = 实测采样率。必须逐周期等长才可信。
         preview = probe_hw.calibration_template(
             measured or args.freq, requested_hz=args.freq, block_bytes=args.block_bytes,
             source="hardware", evidence="square")
@@ -235,20 +238,31 @@ def cmd_calibrate(args, out=print):
             "→ 折算采样率 %.0f Hz"
             % (args.square_hz, square["period_samples"], square["duty"] * 100,
                square["periods"], derived))
+        out("逐周期等长：最大极差 %.2f%%（阈值 %.1f%%）"
+            % (square["max_spread"] * 100, probe.MAX_SQUARE_SPREAD * 100))
         evidence.append("square-%dHz" % args.square_hz)
+        if args.square_calibration:
+            if not args.time_order_verified:
+                out("方波要做正式校准，必须同时给 --time-order-verified（外部非对称序列核对过）")
+                return 1
+            source = "known_square"
+            note = "F103 晶振驱动已知方波：%d 个周期逐周期等长，极差 %.2f%%" % (
+                square["periods"], square["max_spread"] * 100)
+        else:
+            note = "已知方波初筛，连续性未验证（不能签正式校准）"
         if not measured:
             measured = derived
     if not measured:
         out("没有独立时基：不给正式校准。补 --reference-hz（仪器实测 SCK）"
-            "或 --square-hz（已知方波）后重跑。")
+            "或 --square-hz --square-calibration（F103 晶振方波）后重跑。")
         return 1
     calibration = probe_hw.calibration_template(
         measured, requested_hz=args.freq, block_bytes=args.block_bytes,
-        source="hardware", board=args.board, software=args.software,
+        source=source, board=args.board, software=args.software,
         evidence=",".join(evidence + ([args.calibration] if args.calibration else [])),
-        note=("已知方波初筛，连续性未验证" if not args.reference_hz else "独立仪器实测"),
-        calibration_id=args.id)
-    calibration["verified"] = bool(args.reference_hz) and bool(args.time_order_verified)
+        note=note, calibration_id=args.id)
+    signed = bool((args.reference_hz or args.square_calibration) and args.time_order_verified)
+    calibration["verified"] = signed
     calibration["time_order_verified"] = bool(args.time_order_verified)
     path = os.path.join(args.out, "calibration.json") if args.out else args.calibration
     if not path:
@@ -340,6 +354,8 @@ def cmd_bench(args, out=print):
     """
     if not (args.loopback or args.external):
         args._parser.error("bench 必须说明接线：--loopback 或 --external")
+    if args.allow_unsafe:
+        out("警告：已跳过块长安全检查，崩溃会让板子重启；只用于台架排障")
     lengths = _int_list(args.lengths, DEFAULT_LENGTHS)
     freqs = _int_list(args.freqs, DEFAULT_FREQS)
     pairs = [(freq, length) for freq in freqs for length in lengths]
@@ -451,6 +467,8 @@ def build_parser():
     cap.add_argument("--budget-s", type=float, default=probe_hw.BUDGET_S)
     cap.add_argument("--calibration", default="", help="校准文件；没有就只能台架采原始块")
     cap.add_argument("--bench", action="store_true", help="台架：无校准也允许采原始块")
+    cap.add_argument("--allow-unsafe", action="store_true",
+                    help="跳过块长安全检查（51/54/8192 会让板子崩溃重启，仅台架排障用）")
     cap.add_argument("--out", required=True, help="原始块目录（必须不存在或为空）")
     cap.set_defaults(func=cmd_capture)
 
@@ -462,9 +480,13 @@ def build_parser():
     cal.add_argument("--blocks", type=int, default=30, help="台架建议 30 块")
     cal.add_argument("--budget-s", type=float, default=60.0)
     cal.add_argument("--reference-hz", type=int, default=0, help="仪器独立测到的 SCK Hz")
-    cal.add_argument("--square-hz", type=int, default=0, help="已知方波频率 Hz（初筛用）")
+    cal.add_argument("--square-hz", type=int, default=0, help="独立已知方波频率 Hz（F103 晶振输出）")
+    cal.add_argument("--square-calibration", action="store_true",
+                     help="把逐周期等长的晶振方波当正式校准（还需 --time-order-verified）")
     cal.add_argument("--time-order-verified", action="store_true",
                      help="已用外部非对称序列核对过时间顺序")
+    cal.add_argument("--allow-unsafe", action="store_true",
+                     help="跳过块长安全检查（51/54/8192 会让板子崩溃重启，仅台架排障用）")
     cal.add_argument("--board", default="", help="板卡名（写进校准，用于核对）")
     cal.add_argument("--software", default="", help="镜像/MaixPy 版本（写进校准）")
     cal.add_argument("--id", default="", help="校准编号")
@@ -480,6 +502,8 @@ def build_parser():
     ben.add_argument("--lengths", default=DEFAULT_LENGTHS, help="块长列表，字节")
     ben.add_argument("--repeat", type=int, default=10, help="每档重复次数（默认 10）")
     ben.add_argument("--out", default="", help="bench.json 输出目录（可选）")
+    ben.add_argument("--allow-unsafe", action="store_true",
+                    help="跳过块长安全检查（51/54/8192 会让板子崩溃重启，仅台架排障用）")
     ben.add_argument("--_one", action="store_true", help=argparse.SUPPRESS)
     ben.set_defaults(func=cmd_bench)
 

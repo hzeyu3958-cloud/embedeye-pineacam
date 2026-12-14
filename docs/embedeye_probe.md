@@ -2,7 +2,7 @@
 
 2026-12-14 · 默认关闭 · **SPI2 采集已在真机上跑通，采样率尚未校准，测量值仍未验收**
 
-界面上一排最后两个按钮是**「示波器」**和**「逻辑分析仪」**；也可以直接说「测一下串口波特率」。松果 CAM 从目标板 **PA9** 采一段数字波形，
+界面上一排最后两个按钮是**「波形」**和**「串口分析」**；也可以直接说「测一下串口波特率」。松果 CAM 从目标板 **PA9** 采一段数字波形，
 在本地估算发送速率，和串口接收端的当前配置对照。有效时屏幕上有一段真实波形、位宽和速率；
 证据不足时显示「未检查」和原因。**没有模型密钥也能测、能存档、能回放。**
 
@@ -84,24 +84,42 @@ python tools/spi_probe.py capture --loopback --bench --out bench/loopback-1ms
 ### 3.3 校准（没有独立时基就不要签）
 
 ```bash
-# 有独立仪器：给出仪器实测的 SCK，并确认时间顺序已核对
+# A. 有示波器/频率计：给出仪器实测的 SCK，并确认时间顺序已核对
 python tools/spi_probe.py calibrate --loopback --freq 1000000 \
     --reference-hz 999987 --time-order-verified \
     --board maixcam2 --software "maixpy 4.12.6" --out bench/cal-1ms
 
-# 只有已知方波：能初筛，但不签正式校准（verified=false）
-python tools/spi_probe.py calibrate --loopback --freq 1000000 --square-hz 1000 --out bench/cal-sq
+# B. 没有仪器：用带晶振的 F103 输出已知方波（例如 TIM PWM 1 kHz）到 B19
+python tools/spi_probe.py calibrate --external --freq 1000000 \
+    --square-hz 1000 --square-calibration --time-order-verified \
+    --board maixcam2 --software "maixpy 4.12.6" --out bench/cal-f103
+
+# C. 只有已知方波但还没核对时间顺序：只初筛，不签正式校准（verified=false）
+python tools/spi_probe.py calibrate --external --square-hz 1000 --out bench/cal-sq
 ```
 
+**B 的安全条件**（不满足就拒绝，不往下算）：每块至少 10 个完整周期；逐个量相邻上升沿的间隔，
+极差 / 中位数 ≤ 3%（忽长忽短的源不是独立时基）；还要用外部非对称序列核对过时间顺序
+（`--time-order-verified`）。采样率 = 周期点数 × 已知频率，**不是**用 Python 耗时反推。
+F103 的 PWM/定时器时钟必须来自它自己的晶振，不能拿被测 UART 的标称波特率当参考。
+
 工具会打印调用耗时 P50/P99/最大、块间等待 P50/P99/最大、实收/期望字节、失败块数，以及
-**吞吐（8N / 调用耗时）**——吞吐包含驱动和调度开销，**不是 SCK 频率**；采样率只认仪器实测值。
+**吞吐（8N / 调用耗时）**——吞吐包含驱动和调度开销，**不是 SCK 频率**。
 
-校准文件（`calibration.json`）字段：`source`（hardware/synthetic）、`id`、`board`、`software`、
-`pin`、`spi_id`、`mode`、`bits`、`spi_bit_order`、`uart_data_order`、`block_bytes`、`requested_hz`、
-`measured_hz`、`verified`、`time_order_verified`、`created`、`evidence`、`note`。
+校准文件（`calibration.json`）字段：`source`（hardware / known_square / synthetic）、`id`、`board`、
+`software`、`pin`、`spi_id`、`mode`、`bits`、`spi_bit_order`、`uart_data_order`、`block_bytes`、
+`requested_hz`、`measured_hz`、`verified`、`time_order_verified`、`created`、`evidence`、`note`。
 
-应用侧只接受 `source=hardware` 且 `verified` 和 `time_order_verified` 都为真的校准；
-`board`/`software` 配了就必须对得上，否则报「校准与当前硬件不一致」。
+应用侧只接受 `source=hardware`（仪器实测）或 `source=known_square`（逐周期等长已核验的晶振方波），
+且 `verified` 和 `time_order_verified` 都为真的校准；`board`/`software` 配了就必须对得上。
+所以没有仪器也能拿到数值：借一台 F103，让它用晶振输出已知方波，按 B 走一遍即可。
+
+### 3.3.1 危险块长直接拒绝
+
+`RealSpi.open()` 会先查块长：**>50 且不是 4 的倍数**（51、54）或 **>4096**（8192）直接报
+`unsafe_block_length`，不会碰设备——这些长度在 maixcam2 / MaixPy 4.12.6 上实测会让内核崩溃重启。
+只有 `tools/spi_probe.py bench --allow-unsafe` 会显式跳过检查，用于台架复现崩溃，不要给应用用。
+默认 4096 是已验证上限（4 的倍数）。
 
 ### 3.4 采集与分析
 
@@ -132,10 +150,10 @@ python tools/board.py deploy embedeye
 
 | 按钮 | 这一页看到什么 |
 |---|---|
-| **示波器** | 一块采样的数字阶梯波形 + 横轴（覆盖时长、每位宽、校准 MS/s）+ 发送实测/接收配置/下一步 |
-| **逻辑分析仪** | 同一次采样的缩略波形 + 逐块统计（点数、边沿数、高低比例、最短/最长游程、有效帧/坏帧、位宽）+ 解出的字节预览（只在本机显示，不上传模型、不入记录） |
+| **波形** | 一块采样的数字阶梯波形 + 横轴（覆盖时长、每位宽、校准 MS/s）+ 发送实测/接收配置/下一步 |
+| **串口分析** | 同一次采样的缩略波形 + 逐块统计（点数、边沿数、高低比例、最短/最长游程、有效帧/坏帧、位宽）+ 解出的字节预览（只在本机显示，不上传模型、不入记录） |
 
-- 预览页：点「示波器」或「逻辑分析仪」。提示区写着接线（PA9 经 1 kΩ → B19、共地、3.3 V）。
+- 预览页：点「波形」或「串口分析」。提示区写着接线（PA9 经 1 kΩ → B19、共地、3.3 V）。
 - **没校准也能用**：采集照常做，页面显示「未检查：没有校准文件」，但波形和「接线自检」那一行照样有——
   它直接回答「B19 上到底有没有波形」，这是查接线最有用的一句话：
   「一直高电平，没有边沿：这一路没波形」或「200 个边沿，高电平 46%，最短游程 104 点、最长 625 点」。
@@ -233,8 +251,10 @@ python tools/replay.py data/records/20261214_120000_probe --offline --probe
       （含 0x96、0x31、0xE2、0x4B）核对时间顺序，不能只靠回环
 - [ ] 时钟：0.25/0.5/1/2 MHz 各试一遍，用独立时基看每块 8N 个采样沿
 - [ ] 稳定性（应用负载）：预览 + 串口后台 + 语音同时跑，30 块、循环 60 秒
-- [ ] 已知方波：外部 1 kHz、约 50% 方波，每块 ≥10 个完整周期，频率和占空比误差 ≤3%
-- [ ] 采样率校准：拿到 `verified=true` 的校准文件后点「测串口」，确认卡片给出数值
+- [ ] 已知方波：F103 晶振输出 1 kHz、约 50% 方波，每块 ≥10 个完整周期，
+      逐周期极差 ≤3%，频率和占空比误差 ≤3%
+- [ ] 采样率校准：按 `--square-calibration --time-order-verified` 签发 `verified=true` 的校准文件，
+      点「波形」确认卡片给出数值；再核对发射实测值与独立测到的 TX 真值
 - [ ] 被测板：正常固件与 F01 固件，空闲/应用负载各 30 次（共 120 次），参考仪器独立测 TX；
       每组 ≥29 次在 5 s 内报对档位，成功值误差 ≤3%，零错报
 - [ ] 接收端对照：固定 115200、关闭自动切速时，卡片要同时显示「发送实测」和「接收配置」

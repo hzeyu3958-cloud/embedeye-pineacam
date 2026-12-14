@@ -6,7 +6,7 @@
 import pytest
 
 from embedeye import probe
-from probe_support import blocks, square_wave, synth
+from probe_support import blocks, square_wave, square_wave_jitter, synth
 
 CAL = synth.calibration()
 
@@ -310,3 +310,20 @@ def test_signal_stats_constant_level():
     assert high["level"] == "constant_high" and high["edges"] == 0
     assert "没波形" in probe.signal_text(high)
     assert probe.signal_stats(b"")["level"] == "empty"
+
+
+def test_measure_square_rejects_nonuniform_periods():
+    """周期忽长忽短的已知源不能当独立时基，不能拿它反推采样率。"""
+    result = probe.measure_square(square_wave_jitter(), synth.calibration())
+    assert result["status"] == "not_checked"
+    assert result["reason"] == "square_not_uniform"
+    assert result["hz"] is None and result["uniform"] is False
+    assert result["max_spread"] > probe.MAX_SQUARE_SPREAD
+
+
+def test_measure_square_accepts_even_periods():
+    result = probe.measure_square(square_wave(freq=1000.0), synth.calibration())
+    assert result["status"] == "ok"
+    assert result["uniform"] is True
+    assert result["max_spread"] <= probe.MAX_SQUARE_SPREAD
+    assert result["periods"] >= probe.MIN_SQUARE_PERIODS

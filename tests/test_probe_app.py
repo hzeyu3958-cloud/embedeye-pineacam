@@ -68,7 +68,7 @@ def test_probe_is_off_by_default(monkeypatch, tmp_path):
 
 def test_probe_button_is_visible_and_separate(probe_app):
     assert probe_app.btn_probe is not None
-    assert probe_app.btn_probe.label == "示波器"
+    assert probe_app.btn_probe.label == "波形"
     assert probe_app.btn_probe.id == "probe"
     assert len(probe_app.chips) == 4         # 快捷提问仍是四条
     labels = [chip.label for chip in probe_app.chips]
@@ -295,10 +295,10 @@ def test_button_is_ignored_while_busy(probe_app):
 
 
 def test_two_tool_buttons_side_by_side(probe_app):
-    """界面上要有「示波器」和「逻辑分析仪」两个入口，并且不挤占四条快捷提问。"""
+    """界面上要有「波形」和「串口分析」两个入口，并且不挤占四条快捷提问。"""
     assert probe_app.btn_logic is not None and probe_app.btn_logic.id == "logic"
-    assert probe_app.btn_logic.label == "逻辑分析仪"
-    assert probe_app.btn_probe.label == "示波器"
+    assert probe_app.btn_logic.label == "串口分析"
+    assert probe_app.btn_probe.label == "波形"
     assert probe_app.btn_probe.x + probe_app.btn_probe.w <= probe_app.btn_logic.x
     assert probe_app.btn_logic.x + probe_app.btn_logic.w <= probe_app.w
     assert len(probe_app.chips) == 4
@@ -370,7 +370,7 @@ def test_tool_buttons_fit_both_screens(monkeypatch, tmp_path, screen):
         assert probe.x + probe.w <= logic.x
         assert logic.x + logic.w <= app.w
         assert probe.y + probe.h <= app.h
-        for button, label in ((probe, "示波器"), (logic, "逻辑分析仪")):
+        for button, label in ((probe, "波形"), (logic, "串口分析")):
             assert app.ui.text_width(label, 1.0) <= button.w - 6, (screen, label, button.w)
         for chip in app.chips:
             assert chip.x + chip.w <= probe.x

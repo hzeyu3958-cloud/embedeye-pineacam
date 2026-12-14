@@ -41,6 +41,8 @@ MAX_BAD_RATIO = 0.30           # 坏帧 / (好帧 + 坏帧)；速率或位序不
 MIN_CHAIN_RATIO = 0.80         # 相邻有效帧应正好隔 10 位（UART 背靠背发送），接不上就是解错了
 CHAIN_TOLERANCE = 0.35         # 相邻帧间隔允许的偏差（位）
 MIN_PRINTABLE = 0.95           # 解码文本里可打印字符比例
+MIN_SQUARE_PERIODS = 10         # 已知方波至少要 10 个完整周期才算数
+MAX_SQUARE_SPREAD = 0.03       # 逐周期等长：极差/中位数不得超过 3%
 FRAME_BITS = 10                # 起始位 + 8 数据位 + 停止位
 
 # 证据不足/系统异常时的机器可读原因 + 中文提示。顺序即「挑最有用的一条报给用户」的优先级。
@@ -61,6 +63,8 @@ REASON_TEXT = {
     "short_block": "块太短，装不下一个完整帧：调大块长或换更低的候选速率",
     "insufficient_sample_rate": "采样率太低：每位不足 8 点，无法分辨位宽",
     "idle": "这一块没有边沿（一直是高或一直是低），说明本窗口没信号",
+    "square_not_uniform": "方波每个周期不一样长：这个已知源不能当独立时基",
+    "unsafe_block_length": "块长会让板子崩溃重启：拒绝采集，改用 4 的倍数且不超过 4096 字节",
     "no_edges": "这一块没有边沿，看不到数字波形",
     "insufficient_edges": "边沿太少，拟合不出位宽",
     "rate_mismatch": "拟合出的速率不落在 9600/115200 附近：不是本探针支持的速率",
@@ -680,7 +684,7 @@ def waveform_runs(raw, calibration, max_runs=440):
 def preview_text(frames, limit=64):
     """把解出的字节变成能直接看的文本，不可打印字符写成 ·。
 
-    只给界面上的「逻辑分析仪」页用：不写进记录、不发给模型——原始位流能还原串口内容。
+    只给界面上的「串口分析」页用：不写进记录、不发给模型——原始位流能还原串口内容。
     """
     data = bytes(frames or b"")
     if not data:
@@ -694,16 +698,18 @@ def preview_text(frames, limit=64):
 
 
 # ---------------------------------------------------------------- 台架核验（校准工具用）
-def measure_square(blocks, calibration, min_periods=2):
-    """已知方波核验：从采样里量周期和占空比，用来初筛采样率（不参与 UART 解码）。
+def measure_square(blocks, calibration, min_periods=MIN_SQUARE_PERIODS,
+                   max_spread=MAX_SQUARE_SPREAD):
+    """已知方波核验：量周期、占空比，并检查**每个周期是不是一样长**。
 
-    只用于台架：喂一个已知频率的方波，量出来的周期 × 频率就是实测采样率。
-    不是示波器功能，也不接入应用侧的测量卡片。
+    只有逐周期等长（极差/中位数 ≤3%）、周期够多（≥10 个）的晶振源才能拿来反推采样率；
+    抖动很大就说明它不是稳定时基，直接拒绝，不给数值。不参与 UART 解码。
     """
     status, reason, message = calibration_status(calibration)
     if status != "ok":
         return {"status": "error", "reason": reason, "message": message,
-                "hz": None, "duty": None, "periods": 0, "fitted_hz": None}
+                "hz": None, "duty": None, "periods": 0, "fitted_hz": None,
+                "uniform": False, "max_spread": None, "period_samples": None}
     rate = sample_rate_of(calibration)
     periods, duties, flat = [], [], 0
     for block in blocks or ():
@@ -723,18 +729,27 @@ def measure_square(blocks, calibration, min_periods=2):
                 continue
             periods.append(right - left)
             duties.append((high - left) / float(right - left))
+    header = {"periods": len(periods), "flat_blocks": flat, "uniform": False,
+              "max_spread": None, "period_samples": None, "hz": None, "duty": None,
+              "fitted_hz": None}
     if len(periods) < min_periods:
-        return {"status": "not_checked", "reason": "insufficient_edges",
-                "message": "方波周期太少：窗口太短、频率太高，或者根本不是方波",
-                "hz": None, "duty": None, "periods": len(periods), "fitted_hz": None,
-                "flat_blocks": flat, "period_samples": None}
+        return dict(header, status="not_checked", reason="insufficient_edges",
+                    message="方波周期不足 %d 个（现有 %d 个）：窗口太短、频率太高，或不是方波"
+                            % (min_periods, len(periods)))
     period = _median(periods)
     if period <= 0:
-        return {"status": "not_checked", "reason": "insufficient_edges",
-                "message": "量不出周期", "hz": None, "duty": None,
-                "periods": len(periods), "fitted_hz": None, "flat_blocks": flat,
-                "period_samples": None}
+        return dict(header, status="not_checked", reason="insufficient_edges",
+                    message="量不出周期")
+    spread = (max(periods) - min(periods)) / period
+    if spread > max_spread:
+        return dict(header, status="not_checked", reason="square_not_uniform",
+                    message="方波每个周期不一样长：极差 %.2f%% > %.1f%%，不能当独立时基"
+                            % (spread * 100, max_spread * 100),
+                    max_spread=round(spread, 5), period_samples=round(period, 4),
+                    periods=len(periods))
+    derived = rate / period
     return {"status": "ok", "reason": "", "message": "",
-            "hz": round(rate / period, 1), "duty": round(_median(duties), 4),
-            "periods": len(periods), "fitted_hz": round(rate / period, 1),
-            "flat_blocks": flat, "period_samples": round(period, 4)}
+            "hz": round(derived, 1), "fitted_hz": round(derived, 1),
+            "duty": round(_median(duties), 4), "periods": len(periods),
+            "flat_blocks": flat, "uniform": True, "max_spread": round(spread, 5),
+            "period_samples": round(period, 4)}

@@ -83,8 +83,8 @@ class EmbedEyeApp:
         self.probe_calibration = {}
         self.probe_saved = None
         self.probe_dir = ""
-        self.probe_kind = "scope"      # scope=示波器（波形页）/ logic=逻辑分析仪（解码页）
-        self.probe_blocks = []         # 逐块解码统计，逻辑分析仪页用
+        self.probe_kind = "scope"      # scope=波形页 / logic=串口分析页
+        self.probe_blocks = []         # 逐块解码统计，串口分析页用
         self.probe_stats = []          # 逐块接线自检（不看校准：边沿/高低比例/游程）
         self.asr = SpeechRecognizer(auto_disable_ai_isp=bool(self.cfg.get("ee_auto_ai_isp", True)))
         self.asr.start()
@@ -155,8 +155,8 @@ class EmbedEyeApp:
                       for i, (label, _) in enumerate(CHIPS)]
         if self.probe is not None:                  # 工具单独两个按钮，不混进快捷提问
             x = gap + len(CHIPS) * (cw + gap)
-            self.btn_probe = Button("probe", x, self.chip_row_y + 9, cw, 40, "示波器")
-            self.btn_logic = Button("logic", x + cw + gap, self.chip_row_y + 9, cw, 40, "逻辑分析仪")
+            self.btn_probe = Button("probe", x, self.chip_row_y + 9, cw, 40, "波形")
+            self.btn_logic = Button("logic", x + cw + gap, self.chip_row_y + 9, cw, 40, "串口分析")
         # 取景区：页眉之下、提示区之上
         self.area = (0, HEADER_H, w, self.chip_row_y - NOTICE_H - HEADER_H)
         self.page_btn = Button("page", 0, HEADER_H, w, bar_y - HEADER_H, "")
@@ -398,12 +398,12 @@ class EmbedEyeApp:
         if runner is None:
             return ""
         if not runner.enabled:
-            return "示波器/逻辑分析仪不可用：%s" % probe_mod.reason_text(
+            return "波形/串口分析不可用：%s" % probe_mod.reason_text(
                 runner.calibration_error)
         return ""
 
     def on_probe(self, kind="scope"):
-        """点「示波器」/「逻辑分析仪」：同一次采集，两个页面。本地任务，不要密钥。"""
+        """点「波形」/「串口分析」：同一次采集，两个页面。本地任务，不要密钥。"""
         if self.probe is None or self.busy or self.state == "listen":
             return
         question = "测一下串口波特率"
@@ -853,7 +853,7 @@ class EmbedEyeApp:
         elif self.probe is not None:
             # 探针是可用的：把接线说清楚，学生不会去接 B18/B20/B21
             ui.paragraph(12, y, self.w - 24,
-                         "示波器／逻辑分析仪：接线 PA9 经 1 kΩ → B19，两边共地，只用 3.3 V；"
+                         "波形／串口分析：接线 PA9 经 1 kΩ → B19，两边共地，只用 3.3 V；"
                          "B18/B20/B21 是相机输出脚，别接。", MUTED, 0.7)
         else:
             ui.paragraph(12, y, self.w - 24, "点「提问」说出问题，说完停顿一下自动结束；或点下面的快捷提问。", MUTED, 0.78)
@@ -1073,7 +1073,7 @@ class EmbedEyeApp:
         ui.clear()
         summary = self.probe_summary or {}
         ok = summary.get("status") == "ok"
-        self.header("示波器 · " + ("本地实测" if ok else "未检查"),
+        self.header("波形 · " + ("本地实测" if ok else "未检查"),
                     ACCENT if ok else AMBER)
         x, w = 8, self.w - 16
         wave_h = int(min(126, self.h * 0.2))
@@ -1087,7 +1087,7 @@ class EmbedEyeApp:
         ui.show()
 
     def logic_items(self):
-        """逻辑分析仪页：这一路采了多少、每块解出几帧、解出的字节长什么样。"""
+        """串口分析页：这一路采了多少、每块解出几帧、解出的字节长什么样。"""
         summary = self.probe_summary or {}
         values = summary.get("values") or {}
         calibration = self.probe_calibration or {}
@@ -1141,12 +1141,12 @@ class EmbedEyeApp:
         return items
 
     def draw_logic_card(self, main_label="再问", color=ACCENT):
-        """逻辑分析仪页：上面一条缩略波形，下面逐块统计和解出的字节。"""
+        """串口分析页：上面一条缩略波形，下面逐块统计和解出的字节。"""
         ui = self.ui
         ui.clear()
         summary = self.probe_summary or {}
         ok = summary.get("status") == "ok"
-        self.header("逻辑分析仪 · 单路", ACCENT if ok else AMBER)
+        self.header("串口分析 · 单路", ACCENT if ok else AMBER)
         x, w = 8, self.w - 16
         strip_h = int(min(76, self.h * 0.13))
         top = HEADER_H + 4

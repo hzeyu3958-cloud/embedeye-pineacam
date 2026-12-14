@@ -59,3 +59,16 @@ def square_wave(freq=1000.0, fs=1e6, block_bytes=4096, duty=0.5, count=2):
         out.append({"index": index + 1, "raw": bytes(raw), "expected_len": int(block_bytes),
                     "got_len": int(block_bytes), "started_ns": 0, "ended_ns": 0, "error": ""})
     return out
+
+
+def square_wave_jitter(fs=1e6, block_bytes=4096, phases=(0.95, 1.15)):
+    """周期忽长忽短的「假晶振」方波：用来证明非等长源不能当校准。"""
+    samples = bytearray()
+    index = 0
+    while len(samples) < block_bytes * 8:
+        period = int(round((fs / 1000.0) * phases[index % len(phases)]))
+        samples += b"\x01" * (period // 2) + b"\x00" * (period - period // 2)
+        index += 1
+    raw = synth.pack(bytes(samples[:block_bytes * 8]), "msb")
+    return [{"index": 1, "raw": raw, "expected_len": len(raw),
+             "got_len": len(raw), "started_ns": 0, "ended_ns": 0, "error": ""}]

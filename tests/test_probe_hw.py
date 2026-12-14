@@ -296,3 +296,56 @@ def test_stats_flag_constant_levels(tmp_path):
     assert "一直高电平" in high[0]["text"]
     assert "一直低电平" in low[0]["text"]
     assert high[0]["edges"] == 0
+
+
+def test_known_square_calibration_is_accepted_by_app():
+    calibration = synth.calibration(source="known_square")
+    calibration["verified"] = True
+    calibration["time_order_verified"] = True
+    probe_hw.verify_calibration(calibration)      # 不抛异常即可
+
+
+def test_known_square_calibration_still_needs_signing():
+    calibration = synth.calibration(source="known_square")
+    calibration["verified"] = False
+    with pytest.raises(probe_hw.ProbeError) as info:
+        probe_hw.verify_calibration(calibration)
+    assert info.value.reason == "calibration_unverified"
+
+
+@pytest.mark.parametrize("length", [51, 54, 8192])
+def test_real_spi_rejects_dangerous_length(length):
+    """真机实测会崩内核的长度：默认必须在碰设备前直接拒绝。"""
+    from maix import spi
+
+    before = len(spi.SPI.calls) if hasattr(spi.SPI, "calls") else 0
+    with pytest.raises(probe_hw.ProbeError) as info:
+        probe_hw.RealSpi(block_bytes=length).open()
+    assert info.value.reason == "unsafe_block_length"
+    assert "崩溃" in info.value.message
+    if hasattr(spi.SPI, "calls"):
+        assert len(spi.SPI.calls) == before
+
+
+@pytest.mark.parametrize("length", [48, 50, 52, 4096])
+def test_real_spi_accepts_safe_length(length):
+    device = probe_hw.RealSpi(block_bytes=length)
+    device.open()
+    assert device.tx == bytes(length)
+    device.close()
+
+
+def test_allow_unsafe_is_explicit():
+    device = probe_hw.RealSpi(block_bytes=8192, allow_unsafe=True)
+    device.open()                       # 只有 bench --allow-unsafe 才会走到这里
+    device.close()
+
+
+def test_runner_reports_unsafe_length_instead_of_measuring():
+    runner = probe_hw.ProbeRunner(device_factory=lambda: probe_hw.RealSpi(block_bytes=8192))
+    result = runner.measure()
+    assert result["measurement"]["status"] == "error"
+    assert result["measurement"]["reason"] == "unsafe_block_length"
+    assert result["measurement"]["values"] == {}
+    assert "崩溃" in result["summary"]["message"]
+    assert result["capture"]["status"] == "error"
