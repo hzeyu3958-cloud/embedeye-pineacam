@@ -3,6 +3,7 @@
 requests>=2.31     # MAP 客户端：shared/pcamp/map_api.py
 PyYAML>=6.0        # 读 testcases/*/case.yaml：tools/eval.py
 pytest>=8.0        # tests/
+numpy>=1.24        # 电脑端跑 tests/ 需要（shared/pcamp/asr.py 里 import numpy；板上由镜像提供）
 
 # 另外两个不通过 pip 装的东西：
 #   openssh 客户端（ssh / scp）—— tools/board.py 部署和拉记录要用

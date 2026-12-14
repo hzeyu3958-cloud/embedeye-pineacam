@@ -1,0 +1,294 @@
+"""T4/探针：按钮、语音、未配置密钥、模型失败、取消后迟到、写盘失败、默认关闭。
+
+这些用例跑在电脑上的 maix 桩上：证明界面和线程行为对，不证明板子上的时序。
+"""
+import os
+import threading
+
+import pytest
+
+from embedeye import probe, probe_hw
+from probe_support import blocks, hardware_calibration
+from support import FakeClient, wait_until, write_jpeg, write_jpeg
+
+REPLY = "【结论】接收端速率和发送端不一致\n【可能原因】USART1 初始化写成了 115200\n【检查步骤】\n1. 把接收端改成 9600\n【口播】接收端速率不对"
+
+
+def build_app(monkeypatch, tmp_path, enabled=True, calibration=True, probe_blocks=None):
+    import embedeye.ee as ee
+
+    monkeypatch.setenv("PINEACAM_EE_DATA", str(tmp_path / "data"))
+    monkeypatch.setenv("PINEACAM_EE_SERIAL", "0")
+    monkeypatch.delenv("PINEACAM_EE_AUTO", raising=False)
+    if enabled:
+        monkeypatch.setenv("PINEACAM_EE_PROBE_ENABLED", "1")
+        if calibration:
+            path, _cal = hardware_calibration(tmp_path)
+            monkeypatch.setenv("PINEACAM_EE_PROBE_CALIBRATION", path)
+        else:
+            monkeypatch.setenv("PINEACAM_EE_PROBE_CALIBRATION", str(tmp_path / "missing.json"))
+    else:
+        monkeypatch.delenv("PINEACAM_EE_PROBE_ENABLED", raising=False)
+        monkeypatch.delenv("PINEACAM_EE_PROBE_CALIBRATION", raising=False)
+    monkeypatch.setattr(ee, "beep", lambda *a, **k: None)
+    app = ee.EmbedEyeApp()
+    app.cfg["speak"] = False
+    app.JOIN_TIMEOUT = 0.2
+    if app.probe is not None:
+        source = probe_blocks if probe_blocks is not None else blocks(baud=9600)
+        app.probe.device_factory = lambda: probe_hw.FakeDevice(blocks=source)
+    return app
+
+
+@pytest.fixture
+def probe_app(monkeypatch, tmp_path):
+    app = build_app(monkeypatch, tmp_path)
+    yield app
+    app.stop_worker()
+    app.asr.close()
+
+
+def run_until_done(app, timeout=4.0):
+    assert wait_until(lambda: not app.busy, timeout), "工作线程没有结束"
+    return app.probe_summary
+
+
+# ---------------------------------------------------------------- 开关与按钮
+def test_probe_is_off_by_default(monkeypatch, tmp_path):
+    app = build_app(monkeypatch, tmp_path, enabled=False)
+    try:
+        assert app.probe is None
+        assert app.btn_probe is None
+        assert len(app.chips) == 4
+        app.on_probe()                       # 没有按钮也别炸
+        assert app.state == "preview"
+    finally:
+        app.asr.close()
+
+
+def test_probe_button_is_visible_and_separate(probe_app):
+    assert probe_app.btn_probe is not None
+    assert probe_app.btn_probe.label == "测串口"
+    assert probe_app.btn_probe.id == "probe"
+    assert len(probe_app.chips) == 4         # 快捷提问仍是四条
+    labels = [chip.label for chip in probe_app.chips]
+    assert "测串口" not in labels
+
+
+def test_probe_button_layout_fits_screen(probe_app):
+    button = probe_app.btn_probe
+    assert button.x >= 0
+    assert button.x + button.w <= probe_app.w
+    assert button.y + button.h <= probe_app.h
+
+
+def test_preview_draws_probe_button(probe_app):
+    probe_app.state = "preview"
+    probe_app.draw_preview()
+    assert probe_app.ui.screen.shown is not None
+
+
+def test_unavailable_probe_says_why(monkeypatch, tmp_path):
+    app = build_app(monkeypatch, tmp_path, calibration=False)
+    try:
+        assert app.probe is not None and app.probe.enabled is False
+        assert "校准" in app.probe_note()
+        app.on_probe()
+        result = run_until_done(app)
+        assert result["status"] == "error"
+        assert result["reason"] == "calibration_missing"
+        assert result["values"] == {}
+    finally:
+        app.asr.close()
+
+
+# ---------------------------------------------------------------- 按钮路径
+def test_probe_button_measures_without_model_key(probe_app):
+    probe_app.client.key = ""                # 没有 ModelBest Key 也要能测
+    probe_app.on_probe()
+    summary = run_until_done(probe_app)
+    assert summary["status"] == "ok"
+    assert abs(summary["values"]["baud_bd"] - 9600) / 9600 <= 0.03
+    assert probe_app.state == "answer"
+    assert probe_app.answer is None          # 按钮只做本地测量
+    assert probe_app.probe_saved is True
+    assert probe_app.probe_wave
+
+
+def test_probe_result_is_saved_under_records(probe_app):
+    probe_app.on_probe()
+    run_until_done(probe_app)
+    directory = os.path.dirname(probe_app.probe_dir)
+    assert os.path.isdir(probe_app.probe_dir)
+    assert "probe" in os.path.basename(directory)
+    assert os.path.isfile(os.path.join(probe_app.probe_dir, "raw-0001.bin"))
+    assert os.path.isfile(os.path.join(probe_app.probe_dir, "measurement.json"))
+
+
+def test_probe_card_draws_waveform_and_text(probe_app):
+    probe_app.on_probe()
+    run_until_done(probe_app)
+    probe_app.ui.canvas.calls.clear()
+    probe_app.draw_probe_card()
+    kinds = [kind for kind, _args in probe_app.ui.canvas.calls]
+    assert "rect" in kinds and "string" in kinds
+    assert probe_app.ui.screen.shown is not None
+    assert "MS/s" in probe_app.wave_caption()
+    items = probe_app.probe_items()
+    joined = " ".join(text for text, _c, _s in items)
+    assert "Bd" in joined and "位宽" not in joined
+    assert "接收配置" in joined
+    assert any("接收配置" in text for text, _c, _s in items)
+
+
+def test_probe_items_show_receiver_mismatch(probe_app):
+    probe_app.serial = type("S", (), {"info": lambda self=None: {"ok": True, "baud": 115200,
+                                                                 "switched": False}})()
+    probe_app.on_probe()
+    run_until_done(probe_app)
+    items = probe_app.probe_items()
+    text = " ".join(item[0] for item in items)
+    assert "115200" in text and "不一致" in text
+    assert "不匹配" in text
+
+
+# ---------------------------------------------------------------- 语音路径
+def test_voice_probe_request_skips_key_check(probe_app, tmp_path, monkeypatch):
+    probe_app.client.key = ""
+    probe_app.auto_image = str(write_jpeg(tmp_path / "q.jpg"))
+    monkeypatch.setattr(probe_app.asr, "recognize", lambda pcm: "测一下串口波特率")
+    probe_app.begin_question(pcm=b"\x00" * 64)
+    summary = run_until_done(probe_app)
+    assert summary is not None and summary["status"] == "ok"
+    assert probe_app.probe_saved is True
+
+
+def test_voice_plain_question_still_needs_key(probe_app, tmp_path, monkeypatch):
+    probe_app.client.key = ""
+    probe_app.auto_image = str(write_jpeg(tmp_path / "q.jpg"))
+    monkeypatch.setattr(probe_app.asr, "recognize", lambda pcm: "串口乱码怎么办")
+    probe_app.begin_question(pcm=b"\x00" * 64)
+    assert wait_until(lambda: bool(probe_app.error), 4.0)
+    assert "MAP API Key" in probe_app.error
+    assert probe_app.probe_summary is None
+
+
+def test_voice_probe_with_key_adds_explanation(probe_app, tmp_path, monkeypatch):
+    probe_app.auto_image = str(write_jpeg(tmp_path / "q.jpg"))
+    monkeypatch.setattr(probe_app.asr, "recognize", lambda pcm: "测一下串口波特率")
+    probe_app.client = FakeClient(reply=REPLY)
+    probe_app.begin_question(pcm=b"\x00" * 64)
+    summary = run_until_done(probe_app)
+    assert summary["status"] == "ok"
+    assert probe_app.answer is not None
+    assert "不一致" in probe_app.answer.conclusion
+    question = probe_app.client.questions[-1]
+    assert "【探针】" in question
+    assert "Bd" in question and "接收配置" in question
+    assert not probe_app.client.images[-1]      # 不从图片估读
+
+
+def test_voice_probe_without_key_keeps_local_result(probe_app, tmp_path, monkeypatch):
+    probe_app.auto_image = str(write_jpeg(tmp_path / "q.jpg"))
+    monkeypatch.setattr(probe_app.asr, "recognize", lambda pcm: "测一下串口波特率")
+    probe_app.client.key = ""
+    probe_app.begin_question(pcm=b"\x00" * 64)
+    summary = run_until_done(probe_app)
+    assert summary["status"] == "ok"
+    assert probe_app.answer is None
+    assert "未配置" in probe_app.notice
+
+
+def test_model_failure_keeps_local_measurement(probe_app, tmp_path, monkeypatch):
+    from pcamp.map_api import MapError
+
+    probe_app.auto_image = str(write_jpeg(tmp_path / "q.jpg"))
+    monkeypatch.setattr(probe_app.asr, "recognize", lambda pcm: "测一下串口波特率")
+    probe_app.client = FakeClient(fail_with=MapError("网络连接失败"))
+    probe_app.begin_question(pcm=b"\x00" * 64)
+    summary = run_until_done(probe_app)
+    assert summary["status"] == "ok"
+    assert probe_app.answer is None
+    assert not probe_app.error
+    assert "解释失败" in probe_app.notice
+
+
+# ---------------------------------------------------------------- 取消与迟到
+def test_cancel_drops_late_probe_result(probe_app):
+    started, release = threading.Event(), threading.Event()
+
+    def on_call(index):
+        started.set()
+        release.wait(3.0)
+
+    probe_app.probe.device_factory = lambda: probe_hw.FakeDevice(
+        blocks=blocks(baud=9600), on_call=on_call)
+    probe_app.on_probe()
+    assert started.wait(3.0)
+    probe_app.to_preview()                   # 用户点「取消」
+    assert probe_app.busy is False
+    release.set()
+    probe_app.stop_worker()
+    assert probe_app.probe_summary is None
+    assert probe_app.state == "preview"
+
+
+def test_next_request_clears_old_values(probe_app):
+    probe_app.on_probe()
+    run_until_done(probe_app)
+    assert probe_app.probe_summary is not None
+    probe_app.to_preview()
+    assert probe_app.probe_summary is None
+    assert probe_app.probe_wave == []
+    assert probe_app.probe_measure is None
+
+
+# ---------------------------------------------------------------- 写盘失败
+def test_save_failure_is_shown_separately(probe_app, monkeypatch):
+    from embedeye import records
+
+    monkeypatch.setattr(records, "save_probe",
+                        lambda *args, **kwargs: {"ok": False, "error": "disk full"})
+    probe_app.on_probe()
+    run_until_done(probe_app)
+    assert probe_app.probe_saved is False
+    items = " ".join(text for text, _c, _s in probe_app.probe_items())
+    assert "未保存" in items
+
+
+# ---------------------------------------------------------------- 界面状态机
+def test_probe_does_not_change_receiver_or_reset(probe_app):
+    """探针只读接收配置，绝不改波特率、不触发复位。"""
+    calls = {"pulse": 0}
+
+    class FakeSerial:
+        def __init__(self):
+            self.baud = 115200
+
+        def info(self):
+            return {"ok": True, "baud": self.baud, "switched": False}
+
+        def snapshot(self):
+            return ""
+
+    class FakeReset:
+        available = True
+
+        def pulse(self):
+            calls["pulse"] += 1
+            return True
+
+    probe_app.serial, probe_app.reset = FakeSerial(), FakeReset()
+    probe_app.on_probe()
+    summary = run_until_done(probe_app)
+    assert calls["pulse"] == 0
+    assert probe_app.serial.baud == 115200
+    assert summary["receiver"]["baud"] == 115200
+    assert summary["match"] is False
+
+
+def test_button_is_ignored_while_busy(probe_app):
+    probe_app.busy = True
+    probe_app.state = "think"
+    probe_app.on_probe()
+    assert probe_app.state == "think"                # 不会抢占正在跑的提问

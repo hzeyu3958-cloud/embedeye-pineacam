@@ -1,0 +1,157 @@
+"""工具契约：--help 不碰硬件、simulate 生成记录、capture/calibrate 必须声明接线、analyze 复算。"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from embedeye import probe_hw
+from probe_support import synth, square_wave
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_tool():
+    spec = importlib.util.spec_from_file_location(
+        "ee_spi_probe", ROOT / "tools" / "spi_probe.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def tool():
+    return load_tool()
+
+
+@pytest.fixture
+def no_hardware(tool, monkeypatch):
+    """任何真机设备构造都算失败。"""
+    def factory(*args, **kwargs):
+        raise AssertionError("这条命令不该碰硬件")
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", factory)
+
+
+def test_help_without_arguments(tool, no_hardware, capsys):
+    assert tool.main([]) == 0
+    assert "simulate" in capsys.readouterr().out
+
+
+def test_help_flag(tool, no_hardware):
+    with pytest.raises(SystemExit) as info:
+        tool.main(["--help"])
+    assert info.value.code == 0
+
+
+def test_simulate_then_replay(tool, no_hardware, tmp_path, capsys):
+    out = str(tmp_path / "demo")
+    assert tool.main(["simulate", "--baud", "9600", "--receiver-baud", "115200",
+                      "--out", out]) == 0
+    printed = capsys.readouterr().out
+    assert "模拟" in printed and "9600" in printed and "115200" in printed
+    assert "不匹配" in printed
+    record = json.loads((Path(out) / "meta.json").read_text(encoding="utf-8"))
+    assert record["probe"]["status"] == "ok"
+    assert (Path(out) / "probe" / "raw-0001.bin").exists()
+
+    replay_spec = importlib.util.spec_from_file_location("ee_replay2", ROOT / "tools" / "replay.py")
+    replay = importlib.util.module_from_spec(replay_spec)
+    replay_spec.loader.exec_module(replay)
+    lines = []
+    assert replay.replay_probe(out, out=lines.append) is True
+    assert any("模拟" in line for line in lines)
+
+    assert tool.main(["analyze", out]) == 0
+    assert "9600" in capsys.readouterr().out
+
+
+def test_simulate_refuses_to_overwrite(tool, no_hardware, tmp_path):
+    out = tmp_path / "demo"
+    out.mkdir()
+    (out / "something.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit) as info:
+        tool.main(["simulate", "--out", str(out)])
+    assert info.value.code == 2
+
+
+def test_capture_needs_explicit_wiring(tool, no_hardware, tmp_path):
+    with pytest.raises(SystemExit) as info:
+        tool.main(["capture", "--out", str(tmp_path / "raw")])
+    assert info.value.code == 2
+
+
+def test_capture_needs_calibration_or_bench(tool, no_hardware, tmp_path):
+    with pytest.raises(SystemExit) as info:
+        tool.main(["capture", "--external", "--out", str(tmp_path / "raw")])
+    assert info.value.code == 2
+
+
+def test_capture_bench_writes_raw_blocks(tool, monkeypatch, tmp_path, capsys):
+    device = probe_hw.FakeDevice(blocks=synth.make_blocks(baud=9600))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    out = str(tmp_path / "raw")
+    assert tool.main(["capture", "--external", "--bench", "--out", out]) == 0
+    printed = capsys.readouterr().out
+    assert "调用耗时" in printed and "块间等待" in printed
+    assert "未校准" in printed
+    meta = json.loads((Path(out) / "probe" / "meta.json").read_text(encoding="utf-8"))
+    assert len(meta["blocks"]) == probe_hw.MAX_BLOCKS
+    measurement = json.loads((Path(out) / "probe" / "measurement.json")
+                             .read_text(encoding="utf-8"))
+    assert measurement["status"] == "not_checked"
+    assert measurement["reason"] == "calibration_missing"
+
+
+def test_calibrate_from_known_square_wave(tool, monkeypatch, tmp_path, capsys):
+    device = probe_hw.FakeDevice(blocks=square_wave(freq=1000.0))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    out = str(tmp_path / "bench")
+    assert tool.main(["calibrate", "--loopback", "--freq", "1000000",
+                      "--square-hz", "1000", "--out", out]) == 0
+    printed = capsys.readouterr().out
+    assert "已知方波" in printed
+    calibration = json.loads((Path(out) / "calibration.json").read_text(encoding="utf-8"))
+    assert abs(calibration["measured_hz"] - 1e6) / 1e6 < 0.03
+    assert calibration["source"] == "hardware"
+    assert calibration["verified"] is False          # 没有独立仪器：不签正式校准
+    assert calibration["time_order_verified"] is False
+
+
+def test_calibrate_with_reference_hz_signs_calibration(tool, monkeypatch, tmp_path, capsys):
+    device = probe_hw.FakeDevice(blocks=square_wave(freq=1000.0))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    out = str(tmp_path / "bench")
+    assert tool.main(["calibrate", "--loopback", "--reference-hz", "999987",
+                      "--time-order-verified", "--board", "maixcam2",
+                      "--out", out]) == 0
+    calibration = json.loads((Path(out) / "calibration.json").read_text(encoding="utf-8"))
+    assert calibration["measured_hz"] == 999987
+    assert calibration["verified"] is True and calibration["time_order_verified"] is True
+    assert calibration["board"] == "maixcam2"
+    assert "独立仪器实测" in calibration["note"]
+
+
+def test_calibrate_without_reference_refuses(tool, monkeypatch, tmp_path, capsys):
+    device = probe_hw.FakeDevice(blocks=synth.make_blocks(baud=9600))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    assert tool.main(["calibrate", "--external", "--out", str(tmp_path / "bench")]) == 1
+    assert "没有独立时基" in capsys.readouterr().out
+
+
+def test_calibrate_requires_wiring(tool, no_hardware, tmp_path):
+    with pytest.raises(SystemExit) as info:
+        tool.main(["calibrate", "--reference-hz", "1000000"])
+    assert info.value.code == 2
+
+
+def test_timing_stats_reports_percentiles(tool):
+    blocks = synth.make_blocks(baud=9600, blocks=3)
+    for position, block in enumerate(blocks):
+        block["started_ns"] = position * 40_000_000
+        block["ended_ns"] = position * 40_000_000 + 32_768_000
+    stats = tool.timing_stats(blocks, synth.calibration())
+    assert stats["call_p50_ms"] == pytest.approx(32.768, abs=0.01)
+    assert stats["gap_p50_ms"] == pytest.approx(7.232, abs=0.01)
+    assert stats["throughput_hz"] == pytest.approx(8 * 4096 / 0.032768, rel=1e-3)
+    assert stats["failed"] == 0 and stats["got_bytes"] == 3 * 4096

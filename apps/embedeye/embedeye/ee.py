@@ -20,7 +20,7 @@ from pcamp.config import load
 from pcamp.map_api import MapClient, MapError
 from pcamp.ui import ACCENT, AMBER, BG, FG, MUTED, RED, Button, Ui, rgb
 
-from . import board_reset, memory, pipeline, records, serial_probe, watch
+from . import board_reset, memory, pipeline, probe as probe_mod, probe_hw, records, serial_probe, watch
 from .kb import KnowledgeBase
 
 log = logging.getLogger("embedeye")
@@ -71,9 +71,18 @@ class EmbedEyeApp:
         self.session = memory.Session()
         self.serial = self._start_serial()   # 目标板调试串口；关掉或打不开时为 None
         self.reset = self._start_reset()     # 目标板 NRST 自动复位；没配引脚时不可用
+        self.probe = self._start_probe()     # 单路信号探针（测发送速率）；默认关闭时为 None
         self.watcher = watch.Watcher()       # 主动发现：预览页盯着串口自己报警
         self.watch_at = 0.0
         self.last_result = None       # 最近一次诊断的完整结果（记录用）
+        # 探针这次的结果：开始下次请求/取消/失败都要清空，界面上绝不能留旧值
+        self.probe_capture = None
+        self.probe_measure = None
+        self.probe_summary = None
+        self.probe_wave = []
+        self.probe_calibration = {}
+        self.probe_saved = None
+        self.probe_dir = ""
         self.asr = SpeechRecognizer(auto_disable_ai_isp=bool(self.cfg.get("ee_auto_ai_isp", True)))
         self.asr.start()
 
@@ -134,9 +143,14 @@ class EmbedEyeApp:
         self.btn_notes = Button("notes", self.btn_exit.x - bw - gap, bar_y + 12, bw, 60, "笔记")
         self.btn_main = Button("main", gap, bar_y + 12, self.btn_notes.x - 2 * gap, 60, "提问")
         self.chip_row_y = bar_y - CHIP_H
-        cw = (w - gap * (len(CHIPS) + 1)) // len(CHIPS)
+        self.btn_probe = None
+        slots = len(CHIPS) + (1 if self.probe is not None else 0)
+        cw = (w - gap * (slots + 1)) // slots
         self.chips = [Button("chip:%d" % i, gap + i * (cw + gap), self.chip_row_y + 9, cw, 40, label)
                       for i, (label, _) in enumerate(CHIPS)]
+        if self.probe is not None:                  # 探针单独一个按钮，不混进快捷提问
+            self.btn_probe = Button("probe", gap + len(CHIPS) * (cw + gap),
+                                    self.chip_row_y + 9, cw, 40, "测串口")
         # 取景区：页眉之下、提示区之上
         self.area = (0, HEADER_H, w, self.chip_row_y - NOTICE_H - HEADER_H)
         self.page_btn = Button("page", 0, HEADER_H, w, bar_y - HEADER_H, "")
@@ -165,6 +179,19 @@ class EmbedEyeApp:
         except Exception as exc:
             log.warning("自动复位没起来: %s", exc)
             return None
+
+    def _start_probe(self):
+        """探针：默认关闭。关闭时不读校准文件、不初始化 SPI（from_config 里就是这条分支）。"""
+        if not self.cfg.get("ee_probe_enabled"):
+            return None
+        try:
+            runner = probe_hw.ProbeRunner.from_config(self.cfg)
+        except Exception as exc:                     # 配置写错也不能让应用起不来
+            log.warning("探针没起来: %s", exc)
+            runner = probe_hw.ProbeRunner(calibration_error="calibration_invalid")
+        log.info("探针：%s", "可用" if runner.enabled else
+                 "不可用（%s）" % probe_mod.reason_text(runner.calibration_error))
+        return runner
 
     def using_test_image(self):
         """调试模式：用固定图片代替拍照。"""
@@ -289,16 +316,22 @@ class EmbedEyeApp:
 
     def _ask(self, job, pcm=None, jpeg=None, preset=None):
         try:
-            if not self.client.key:
-                raise MapError("还没配置 MAP API Key：写入 /root/pineacam/config.json 的 api_key")
             if preset is None:
                 self.status = "识别中…"
                 self.question = self.asr.recognize(pcm) if pcm else ""
                 log.info("识别到问题: %s", self.question)
                 if not self.question:
                     raise RuntimeError("没听清，请离麦克风近一点再说一次")
+                # 先判「测串口」：本地测量不需要密钥，不能卡在下面的密钥检查上
+                if probe_mod.is_probe_request(self.question):
+                    self._clear_probe_result()
+                    self.answer, self.error = None, ""
+                    self._probe_job(job, True, self.question)
+                    return
             else:
                 self.question = preset
+            if not self.client.key:
+                raise MapError("还没配置 MAP API Key：写入 /root/pineacam/config.json 的 api_key")
             if not self.alive(job):
                 return
             self.status = "分析中…"
@@ -338,6 +371,117 @@ class EmbedEyeApp:
         """把“正在查哪一项”显示到界面上（体检用）；这次提问作废后不再写。"""
         if self.alive(job):
             self.status = text
+
+    # ------------------------------------------------------------ 探针
+    def _clear_probe_result(self):
+        """失败、取消、开始下次请求都要清掉旧值：界面上绝不能留着上一次的数字。"""
+        self.probe_capture = None
+        self.probe_measure = None
+        self.probe_summary = None
+        self.probe_wave = []
+        self.probe_calibration = {}
+        self.probe_saved = None
+        self.probe_dir = ""
+
+    def probe_note(self):
+        """预览页的一行提示：探针不可用时说清为什么，可用时给接线。"""
+        runner = self.probe
+        if runner is None:
+            return ""
+        if not runner.enabled:
+            return "测串口不可用：%s" % probe_mod.reason_text(runner.calibration_error)
+        return ""
+
+    def on_probe(self):
+        """点「测串口」：本地任务，不拍照、不需要模型密钥。"""
+        if self.probe is None or self.busy or self.state == "listen":
+            return
+        question = "测一下串口波特率"
+        self.stop_announce()
+        self.close_camera()                    # 采集期间不再读帧，少一份负载
+        self._clear_probe_result()
+        self.answer, self.error = None, ""
+        self.question = question
+        self.state, self.status, self.page = "think", "采集中…", 0
+        self.start_worker(self._probe_job, False, question)
+
+    def _probe_job(self, job, explain, question="测一下串口波特率"):
+        """采集 → 解码 → 存档 →（可选）请模型解释。用 job 判断自己是否已经过期。"""
+        runner = self.probe
+        try:
+            if runner is None:
+                raise RuntimeError("探针未启用")
+            self._set_status(job, "采集中…")
+            result = runner.measure(cancel=job.cancel,
+                                    on_stage=lambda text: self._set_status(job, text),
+                                    receiver_info=self._serial_info())
+            if not self.alive(job):            # 取消后迟到的结果一律不写界面
+                return
+            self.probe_capture = result.get("capture")
+            self.probe_measure = result.get("measurement")
+            self.probe_summary = result.get("summary")
+            self.probe_calibration = result.get("calibration") or {}
+            blocks = (result.get("capture") or {}).get("blocks") or []
+            self.probe_wave = runner.waveform(
+                blocks, used=(self.probe_measure or {}).get("used_blocks"))
+            self.probe_saved = self._save_probe_record(question, result)
+            self.state, self.page, self.status = "answer", 0, "完成"
+            measurement = self.probe_measure or {}
+            log.info("探针：%s %s %s", measurement.get("status"),
+                     measurement.get("reason") or "", measurement.get("values") or {})
+            if explain:
+                self._explain_probe(job, question)
+        except Exception as exc:
+            log.exception("探针流程异常")
+            if self.alive(job):
+                self._fail(f"测串口失败：{type(exc).__name__}: {str(exc)[:70]}", job)
+
+    def _explain_probe(self, job, question):
+        """可选：把当次摘要交给模型解释。模型不可用时保留本地测量值。"""
+        summary = self.probe_summary or {}
+        if not self.client.key:
+            self.flash("未配置 MAP API Key：只显示本地测量结果", AMBER, 6)
+            return
+        try:
+            self._set_status(job, "解释中…")
+            result = pipeline.diagnose(self.client, self.kb, question, None,
+                                       serial_text=self.serial_snapshot(),
+                                       serial_info=self._serial_info(),
+                                       on_stage=lambda text: self._set_status(job, text),
+                                       history=self.session.context(),
+                                       model=self.cfg["ee_model"], probe=summary)
+            if not self.alive(job):
+                return
+            if result.answer.is_empty():
+                raise RuntimeError("模型没有返回有效内容")
+            self.answer = result.answer
+            self.intent, self.intent_label = result.intent, result.intent_label
+            self.last_result = result
+            self.session.add(question, result.answer)
+            self._save_record(result, None, self.serial_snapshot())
+            if self.cfg["speak"] and result.answer.oral and self.alive(job):
+                self._speak(job, result.answer.oral)
+            if self.alive(job):
+                self.status = "完成"
+        except Exception as exc:
+            log.warning("探针解释失败: %s", exc)
+            if self.alive(job):
+                self.flash("模型解释失败，本地测量结果还在", AMBER, 6)
+
+    def _save_probe_record(self, question, result):
+        """探针独立存档；写盘失败只在界面上显示「未保存」，不能说可回放。"""
+        try:
+            directory = records.new_dir(self.data_dir, tag="probe")
+            saved = records.save_probe(directory, result.get("capture"),
+                                       result.get("measurement"),
+                                       calibration=result.get("calibration"),
+                                       summary=result.get("summary"), question=question,
+                                       request_id=os.path.basename(directory))
+            self.probe_dir = saved.get("dir", "")
+            return bool(saved.get("ok"))
+        except Exception as exc:
+            log.warning("探针记录保存失败: %s", exc)
+            return False
 
     def _recheck_after_reset(self, job, result, jpeg):
         """体检发现异常时，先给目标板一个复位脉冲，再体检一次。
@@ -673,6 +817,8 @@ class EmbedEyeApp:
             self.draw_notice()
             for chip in self.chips:
                 ui.button(chip, color=(58, 70, 92))
+            if self.btn_probe is not None:
+                ui.button(self.btn_probe, color=(96, 78, 40))
         self.draw_bar("结束" if listening else "提问", AMBER if listening else ACCENT, notes=not listening)
         ui.show()                                   # 画布推到屏幕（漏掉这一行就是黑屏）
 
@@ -685,6 +831,13 @@ class EmbedEyeApp:
             ui.paragraph(12, y, self.w - 24, "未配置 MAP API Key：只能预览，提问后会提示。", RED, 0.78)
         elif self.serial_hint():
             ui.paragraph(12, y, self.w - 24, self.serial_hint(), AMBER, 0.78)
+        elif self.probe_note():
+            ui.paragraph(12, y, self.w - 24, self.probe_note(), AMBER, 0.74)
+        elif self.probe is not None:
+            # 探针是可用的：把接线说清楚，学生不会去接 B18/B20/B21
+            ui.paragraph(12, y, self.w - 24,
+                         "测串口：点「测串口」。接线 PA9 经 1 kΩ → B19，两边共地，只用 3.3 V；"
+                         "B18/B20/B21 是相机输出脚，别接。", MUTED, 0.7)
         else:
             ui.paragraph(12, y, self.w - 24, "点「提问」说出问题，说完停顿一下自动结束；或点下面的快捷提问。", MUTED, 0.78)
 
@@ -697,6 +850,51 @@ class EmbedEyeApp:
             ui.button(self.btn_notes, label, (58, 70, 92))
         ui.button(self.btn_exit, color=(58, 70, 92))
 
+    def probe_items(self):
+        """探针结果页的文字（波形另画）：结论来自本地测量，模型最多补一段解释。"""
+        summary = self.probe_summary or {}
+        values = summary.get("values") or {}
+        quality = summary.get("quality") or {}
+        receiver = summary.get("receiver") or {}
+        ok = summary.get("status") == "ok"
+        items = [("问：" + (self.question or "测一下串口波特率"), MUTED, 0.72)]
+        if summary.get("source") == "synthetic":
+            items.append(("模拟数据：合成样本，不是硬件实测", AMBER, 0.78))
+        if ok:
+            items += [("发送实测", AMBER, 0.72),
+                      ("%.1f Bd，每位 %.3f µs" % (values.get("baud_bd", 0.0),
+                                                  values.get("bit_us", 0.0)), FG, 0.95),
+                      ("测量质量", AMBER, 0.72),
+                      ("有效帧 %d，坏帧 %d，用了 %d 块，拟合残差 %.3f 位"
+                       % (quality.get("valid_frames", 0), quality.get("bad_frames", 0),
+                          quality.get("blocks_used", 0), quality.get("residual_bits") or 0.0),
+                       FG, 0.8)]
+        else:
+            items += [("未检查", AMBER, 0.8),
+                      (summary.get("message") or "证据不足，这次不给数值", FG, 0.9)]
+        if receiver.get("known") and receiver.get("ok"):
+            text = "%d Bd%s" % (receiver["baud"], "（自动切换过）" if receiver.get("switched") else "")
+            if summary.get("match") is True:
+                items += [("接收配置", AMBER, 0.72), (text + "，与实测一致", ACCENT, 0.9)]
+            elif summary.get("match") is False:
+                items += [("接收配置", AMBER, 0.72), (text + "，与实测不一致", RED, 0.9)]
+            else:
+                items += [("接收配置", AMBER, 0.72), (text, FG, 0.9)]
+        else:
+            items += [("接收配置", AMBER, 0.72),
+                      ("未知（串口没读到内容），不判断是否匹配", MUTED, 0.8)]
+        if summary.get("advice"):
+            items += [("下一步", AMBER, 0.72), (summary["advice"], FG, 0.85)]
+        if self.answer is not None:
+            items += [("解读", AMBER, 0.72), (self.answer.conclusion, FG, 0.9)]
+            items += [("· " + step, FG, 0.82) for step in list(self.answer.steps)[:4]]
+        if self.probe_saved is False:
+            items.append(("未保存：记录写盘失败，这次结果不能回放", RED, 0.8))
+        elif self.probe_saved:
+            path = self.probe_dir.replace("/maixapp/apps/embedeye/data/", "")
+            items.append(("已存档：" + path, MUTED, 0.62))
+        return items
+
     def result_items(self):
         """回答页/笔记页的内容：[(文字, 颜色, 字号倍数)]。"""
         if self.state == "notes":
@@ -705,6 +903,8 @@ class EmbedEyeApp:
                 items.append((name, AMBER, 0.72))
                 items += [(line.strip(" •-\t"), FG, 0.82) for line in body.split("\n") if line.strip(" •-\t")]
             return items
+        if self.probe_summary is not None:          # 测串口：本地测量卡片，不是模型回答
+            return self.probe_items()
         if self.busy and self.answer is None and not self.error:
             items = []
             if self.question:
@@ -783,6 +983,80 @@ class EmbedEyeApp:
         self.draw_bar(main_label, color, notes)
         ui.show()                                   # 画布推到屏幕
 
+    # ------------------------------------------------------------ 探针结果页
+    def wave_caption(self):
+        """波形的横轴说明：覆盖时长、每位宽、校准采样率都由实测值算，不写常数。"""
+        runs = self.probe_wave or []
+        rate = probe_mod.sample_rate_of(self.probe_calibration)
+        if not runs or not rate:
+            return "没有波形：这次没采到可用数据"
+        total = sum(item[1] for item in runs)
+        span_ms = 1000.0 * total / rate
+        text = "横轴 0–%.2f ms · 覆盖 %.2f ms · 校准 %.3f MS/s" % (span_ms, span_ms, rate / 1e6)
+        values = (self.probe_summary or {}).get("values") or {}
+        if values.get("bit_us"):
+            text += " · 每位 %.3f µs" % values["bit_us"]
+        return text
+
+    def draw_waveform(self, x, y, w, h):
+        """数字阶梯波形：高低电平各画一条横线，跳变处画竖线；窄脉冲画成亮线不丢。"""
+        ui = self.ui
+        ui.canvas.draw_rect(x, y, w, h, rgb((0, 0, 0)), thickness=-1)
+        runs = self.probe_wave or []
+        total = sum(item[1] for item in runs)
+        if not runs or not total:
+            ui.centered(y + h // 2 - 10, "没有波形（未检查）", MUTED, 0.8)
+            return
+        high_y, low_y = y + 8, y + h - 12
+        scale = (w - 4) / float(total)
+        position, previous = 0.0, None
+        for level, samples, glitch in runs:
+            left = x + 2 + int(position * scale)
+            right = x + 2 + int((position + samples) * scale)
+            top = high_y if level else low_y
+            ui.canvas.draw_rect(left, top, max(1, right - left), 3,
+                                rgb(ACCENT if level else (96, 146, 196)), thickness=-1)
+            if previous is not None and previous != level:   # 跳变：补一根竖线，看起来才像阶梯
+                ui.canvas.draw_rect(left, high_y, 1, low_y - high_y + 3, rgb(MUTED), thickness=-1)
+            if glitch:                                       # 降采样时被压窄的脉冲：标出来
+                ui.canvas.draw_rect(left, high_y, 1, low_y - high_y + 3, rgb(AMBER), thickness=-1)
+            previous = level
+            position += samples
+
+    def draw_probe_card(self, main_label="再问", color=ACCENT):
+        ui = self.ui
+        ui.clear()
+        summary = self.probe_summary or {}
+        ok = summary.get("status") == "ok"
+        self.header("串口测速 · " + ("本地实测" if ok else "未检查"),
+                    ACCENT if ok else AMBER)
+        x, w = 8, self.w - 16
+        wave_h = int(min(126, self.h * 0.2))
+        top = HEADER_H + 4
+        self.draw_waveform(x, top, w, wave_h)
+        ui.text(x + 2, top + wave_h + 3, self.wave_caption(), MUTED, 0.6)
+        text_top = top + wave_h + 26
+        height = self.h - ui.BAR_H - 24 - text_top
+        pages, lines, used = [], [], 0
+        for text, color_, scale in self.result_items():
+            for line in ui.wrap(text, w - 4, scale):
+                line_h = int(22 * scale) + 7
+                if used + line_h > height and lines:
+                    pages.append(lines)
+                    lines, used = [], 0
+                lines.append((line, color_, scale))
+                used += line_h
+        pages.append(lines)
+        self.page = max(0, min(self.page, len(pages) - 1))
+        y = text_top
+        for line, color_, scale in pages[self.page]:
+            ui.text(x, y, line, color_, scale)
+            y += int(22 * scale) + 7
+        foot = f"第 {self.page + 1}/{len(pages)} 页 · 点文字翻页" if len(pages) > 1 else "点文字翻页"
+        ui.text(12, self.h - ui.BAR_H - 20, foot, MUTED, 0.65)
+        self.draw_bar(main_label, color, notes=True)
+        ui.show()
+
     # ------------------------------------------------------------ 状态切换
     def to_preview(self):
         if os.environ.get("PINEACAM_EE_TRACE"):
@@ -790,6 +1064,7 @@ class EmbedEyeApp:
             log.info("TRACE to_preview <- %s", " <- ".join(f"{f.name}:{f.lineno}" for f in traceback.extract_stack()[-4:-1]))
         self.stop_worker()
         self.error, self.answer = "", None
+        self._clear_probe_result()
         self.state = "preview"
         self.preview_since = time.monotonic()
         self.page = 0
@@ -800,6 +1075,7 @@ class EmbedEyeApp:
     def begin_question(self, preset=None, pcm=None):
         jpeg = None
         self.photo, self.photo_small = None, None
+        self._clear_probe_result()                 # 新的请求：上一次的测量值立刻作废
         self.stop_announce()                       # 别再念主动提示，万一录音会把自己的声音录进去
         if self.using_test_image():
             with open(self.auto_image, "rb") as f:
@@ -895,6 +1171,8 @@ class EmbedEyeApp:
         while not app.need_exit():
             if self.state == "preview":
                 ui.buttons = [self.btn_main, self.btn_notes, self.btn_exit] + self.chips
+                if self.btn_probe is not None:
+                    ui.buttons.append(self.btn_probe)
             elif self.state == "listen":
                 ui.buttons = [self.btn_main, self.btn_exit]
             else:
@@ -906,6 +1184,8 @@ class EmbedEyeApp:
                 break
             if bid == "main":
                 self.on_main()
+            elif bid == "probe":
+                self.on_probe()
             elif bid == "notes":
                 self.on_notes()
             elif bid == "page":
@@ -950,7 +1230,11 @@ class EmbedEyeApp:
                     fingerprint = (self.page, self.error, id(self.answer), len(self.session.turns))
                     if fingerprint != shown:
                         shown = fingerprint
-                        self.draw_result("再问", RED if self.error else ACCENT, notes=True)
+                        if self.probe_summary is not None:
+                            ok = self.probe_summary.get("status") == "ok"
+                            self.draw_probe_card("再问", ACCENT if ok else AMBER)
+                        else:
+                            self.draw_result("再问", RED if self.error else ACCENT, notes=True)
             elif self.state == "notes":
                 fingerprint = (self.page, self.note_path)
                 if fingerprint != shown:

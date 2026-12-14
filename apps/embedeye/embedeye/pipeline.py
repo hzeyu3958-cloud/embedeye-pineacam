@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import answer as ans
+from . import probe as probe_mod
 from . import router
 
 SERIAL_LIMIT = 1500            # 串口段最多保留末尾这么多字符：关键信息通常在最后几行
@@ -36,6 +37,7 @@ class Result:
     previous: object = None        # 复位前第一次体检的完整结果；复位后也不能丢
     sent_jpeg: object = None       # 复位后复查实际发出去的照片（记录用，和第一次不同）
     sent_serial: str = ""          # 复位后复查实际发出去的串口内容（记录用）
+    probe: object = None           # 这次请求附带的探针摘要（只在“测串口”时非空）
 
 
 @dataclass
@@ -190,12 +192,15 @@ def has_problem(report):
 
 
 def diagnose(client, kb, question, jpeg=None, serial_text="", use_kb=True, history=(),
-             model=None, max_tokens=600, serial_info=None, on_stage=None, before_text=""):
-    """一次完整的诊断：问题 + 照片 +（可选）知识库/串口 → Result。
+             model=None, max_tokens=600, serial_info=None, on_stage=None, before_text="",
+             probe=None):
+    """一次完整的诊断：问题 + 照片 +（可选）知识库/串口/探针 → Result。
 
     client 需要提供 complete(model, messages, max_tokens=..., images=[jpeg])。
     问题命中“整板体检”时改走体检提示词：本地先测四项，再由模型逐项给结论。
     before_text 是自动复位前那一轮的体检证据，让模型说“暂时正常，复位前出现过…”。
+    probe 只在这次请求确实是「测串口」时才传：它是 summarize_probe() 的摘要，
+    里面只有状态、数值和原因，没有原始位流——原样发给模型会让它去猜波形。
     """
     model = model or ans.MODEL
     started = time.monotonic()
@@ -206,6 +211,7 @@ def diagnose(client, kb, question, jpeg=None, serial_text="", use_kb=True, histo
         snippets = kb.search(retrieval_query(question, label))
     use_image = bool(info.get("image")) and jpeg is not None
     serial = serial_excerpt(serial_text)
+    probe_text = probe_mod.brief(probe) if probe else ""
     report = None
     if intent == "checkup":
         report = checkup(serial, serial_info, on_stage=on_stage)
@@ -214,11 +220,12 @@ def diagnose(client, kb, question, jpeg=None, serial_text="", use_kb=True, histo
                                         still_bad=has_problem(report))
     else:
         messages = ans.build_messages(question, label, router.FOCUS.get(intent, ""), snippets,
-                                     list(history), has_image=use_image, serial_text=serial)
+                                     list(history), has_image=use_image, serial_text=serial,
+                                     probe_text=probe_text)
     raw = client.complete(model, messages, max_tokens=max_tokens,
                           images=[jpeg] if use_image else None)
     elapsed = time.monotonic() - started
     return Result(answer=ans.parse(raw), intent=intent, intent_label=label, kb_snippets=snippets,
                   messages=messages, raw_response=(raw or "").strip(), model=model,
                   elapsed_s=elapsed, question=question, used_image=use_image,
-                  serial_chars=len(serial), checkup=report)
+                  serial_chars=len(serial), checkup=report, probe=probe or None)

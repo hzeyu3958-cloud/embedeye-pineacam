@@ -4,3 +4,6 @@ shots/
 _ref/
 pineacam-docs/
 .workbuddy/
+.probe-demo*/
+.pytest-tmp/
+bench/

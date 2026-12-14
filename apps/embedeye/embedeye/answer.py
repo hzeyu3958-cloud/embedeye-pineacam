@@ -25,17 +25,28 @@ SYSTEM = (
 
 SOURCES_NO_SERIAL = "【画面】【问题】【知识库】【最近的问答】"
 SOURCES_SERIAL = "【画面】【问题】【知识库】【最近的问答】【串口】"
+SOURCES_PROBE = "【画面】【问题】【知识库】【最近的问答】【串口】【探针】"
 SERIAL_RULE = (
     "\n5. 【串口】是目标板自己打印的内容，可以直接引用其中的行；里面没出现的报错、变量、寄存器值不许补全或编造。"
     "串口可能是乱码或波特率不对，看不出内容时就说看不出，不要猜。"
 )
+PROBE_RULE = (
+    "\n6. 【探针】是相机在本地实测的数字结果（发送端位宽和速率），只能照抄数字和状态来作解释，"
+    "不许改数值、不许换算成别的档位、不许从照片估读，也不许自己编造波形或测量卡片。"
+    "状态是“未检查”时，只说明原因和下一步怎么做，绝不给一个估计值。"
+)
 
 
-def system_prompt(has_serial=False):
-    """有串口时才在系统提示词里列出【串口】，否则模型不会去编一段不存在的串口。"""
+def system_prompt(has_serial=False, has_probe=False):
+    """有串口时才在系统提示词里列出【串口】，有探针结果时才列【探针】，免得模型去编。"""
+    sources = SOURCES_PROBE if (has_probe and has_serial) else (
+        SOURCES_SERIAL if has_serial else SOURCES_NO_SERIAL)
+    text = SYSTEM.format(sources=sources)
     if has_serial:
-        return SYSTEM.format(sources=SOURCES_SERIAL) + SERIAL_RULE
-    return SYSTEM.format(sources=SOURCES_NO_SERIAL)
+        text += SERIAL_RULE
+    if has_probe:
+        text += PROBE_RULE
+    return text
 
 
 # 整板体检用的是另一套提示词：不用回答提问，只按四项出结论。
@@ -166,7 +177,8 @@ def _split_list(block, skip=""):
     return _take(out)
 
 
-def build_messages(question, intent, focus, kb_snippets, history, has_image=True, serial_text=""):
+def build_messages(question, intent, focus, kb_snippets, history, has_image=True, serial_text="",
+                   probe_text=""):
     parts = [f"【问题】{question}", f"【问题类型】{intent}"]
     if focus:
         parts.append(f"【回答重点】{focus}")
@@ -177,7 +189,10 @@ def build_messages(question, intent, focus, kb_snippets, history, has_image=True
         parts.append("【最近的问答】\n" + "\n".join(history))
     if serial_text:
         parts.append("【串口】目标板串口的最后一段输出（可能不完整、可能乱码）：\n" + serial_text)
-    return [{"role": "system", "content": system_prompt(bool(serial_text))},
+    if probe_text:
+        # 只放当次有效摘要（或未检查原因），原始位流不上模型
+        parts.append("【探针】相机本地实测结果（数字不要改）：\n" + probe_text)
+    return [{"role": "system", "content": system_prompt(bool(serial_text), bool(probe_text))},
             {"role": "user", "content": "\n\n".join(parts)}]
 
 
