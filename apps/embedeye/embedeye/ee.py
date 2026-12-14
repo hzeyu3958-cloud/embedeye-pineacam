@@ -835,7 +835,7 @@ class EmbedEyeApp:
                 ui.button(chip, color=(58, 70, 92))
             if self.btn_probe is not None:
                 ui.button(self.btn_probe, color=(96, 78, 40))
-                ui.button(self.btn_logic, color=(66, 74, 96))
+                ui.button(self.btn_logic, color=(44, 92, 104))
         self.draw_bar("结束" if listening else "提问", AMBER if listening else ACCENT, notes=not listening)
         ui.show()                                   # 画布推到屏幕（漏掉这一行就是黑屏）
 

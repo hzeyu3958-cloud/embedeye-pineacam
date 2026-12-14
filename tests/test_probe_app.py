@@ -358,3 +358,21 @@ def test_unavailable_probe_still_shows_waveform_and_selfcheck(monkeypatch, tmp_p
         assert app.ui.screen.shown is not None
     finally:
         app.asr.close()
+
+
+@pytest.mark.parametrize("screen", ["480x640", "640x480"])
+def test_tool_buttons_fit_both_screens(monkeypatch, tmp_path, screen):
+    """真机是 480x640 竖屏，命令行跑是 640x480：两个工具按钮都得装得下、不重叠。"""
+    monkeypatch.setenv("PINEACAM_FAKE_SCREEN", screen)
+    app = build_app(monkeypatch, tmp_path)
+    try:
+        probe, logic = app.btn_probe, app.btn_logic
+        assert probe.x + probe.w <= logic.x
+        assert logic.x + logic.w <= app.w
+        assert probe.y + probe.h <= app.h
+        for button, label in ((probe, "示波器"), (logic, "逻辑分析仪")):
+            assert app.ui.text_width(label, 1.0) <= button.w - 6, (screen, label, button.w)
+        for chip in app.chips:
+            assert chip.x + chip.w <= probe.x
+    finally:
+        app.asr.close()
