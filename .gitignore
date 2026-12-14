@@ -6,4 +6,5 @@ pineacam-docs/
 .workbuddy/
 .probe-demo*/
 .pytest-tmp/
+.pytest-run*/
 bench/

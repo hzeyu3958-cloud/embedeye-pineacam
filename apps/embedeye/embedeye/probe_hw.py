@@ -25,6 +25,7 @@ log = logging.getLogger("embedeye.probe_hw")
 
 CALIBRATION_FORMAT = 1
 BLOCK_BYTES = 4096                    # 1 MS/s 下约 32.8 ms，够 9600 的 30 帧
+SAFE_BLOCK_BYTES = 4096               # 实测上限：8192 会崩，非 4 倍数（>50）也会崩
 MAX_BLOCKS = 4
 BUDGET_S = 5.0                        # 一次请求最多采这么久，可取消
 SPI_ID = 2
@@ -149,6 +150,11 @@ class RealSpi:
 
     def open(self):
         from maix import pinmap, spi            # 只有真机才走到这里
+        if self.block_bytes % 4 or self.block_bytes > SAFE_BLOCK_BYTES:
+            # 2026-12-14 实测（maixcam2 / MaixPy 4.12.6 / 1 MHz）：>50 且不是 4 的倍数的
+            # 长度（51、54）和 8192 会让内核直接崩，4096 稳定。这里只提示，不替调用方改长度。
+            log.warning("块长 %d 有风险：这块板子上建议用 4 的倍数且不超过 %d",
+                        self.block_bytes, SAFE_BLOCK_BYTES)
         for pin, func in self.pins:
             try:
                 code = pinmap.set_pin_function(pin, func)
@@ -171,11 +177,16 @@ class RealSpi:
 
     def close(self):
         dev, self.dev = self.dev, None
-        if dev is not None:
-            try:
-                dev.close()
-            except Exception as exc:
-                log.warning("关闭 SPI 异常: %s", exc)
+        if dev is None:
+            return
+        closer = getattr(dev, "close", None)      # 4.12.6 的 SPI 没有 close()，只能丢引用
+        if closer is None:
+            log.debug("这块镜像的 SPI 没有 close()，直接丢掉引用")
+            return
+        try:
+            closer()
+        except Exception as exc:
+            log.warning("关闭 SPI 异常: %s", exc)
 
 
 class FakeDevice:
@@ -212,11 +223,11 @@ class FakeDevice:
             raise ProbeError("device_error", "模拟设备在第 %d 次读的时候出错" % (index + 1))
         if not self.blocks:
             return b""
-        # 目标板会一直发，假设备就循环供块（够采几块用）
+        # 目标板会一直发，假设备就循环供块（够采几块用）；按请求长度返回，像真机一样
         raw = bytes(self.blocks[index % len(self.blocks)].get("raw") or b"")
         if self.short_at is not None and index == self.short_at:
             return raw[:max(0, self.short_bytes)]
-        return raw
+        return raw[:int(length)]
 
     def close(self):
         self.closed = True

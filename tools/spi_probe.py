@@ -19,28 +19,34 @@ SPI2 对应 B18 MOSI / B19 MISO / B20 SCK / B21 CS1，主机、模式 0、8 位�
 """
 import argparse
 import importlib.util
+import json
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-for path in (os.path.join(ROOT, "apps", "embedeye"), os.path.join(ROOT, "shared"), HERE):
+# 板端：脚本可以只拷这一个文件过去，包从已部署的 /maixapp/apps/embedeye 找
+for path in (os.path.join(ROOT, "apps", "embedeye"), os.path.join(ROOT, "shared"),
+             "/maixapp/apps/embedeye", HERE):
     if path not in sys.path:
         sys.path.insert(0, path)
 
 from embedeye import probe, probe_hw, records        # noqa: E402
 
-
-def _load_synth():
-    """样本生成器按文件加载，确保它和 embedeye.probe 不是同一个模块对象。"""
-    path = os.path.join(HERE, "probe_synth.py")
-    spec = importlib.util.spec_from_file_location("probe_synth", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+_synth = None
 
 
-synth = _load_synth()
+def synth_module():
+    """样本生成器按需加载：真机只采集/校准时不需要它，板上也就不必拷第二个文件。"""
+    global _synth
+    if _synth is None:
+        path = os.path.join(HERE, "probe_synth.py")
+        spec = importlib.util.spec_from_file_location("probe_synth", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _synth = module
+    return _synth
 
 
 def _percentile(values, q):
@@ -106,6 +112,7 @@ def _print_summary(summary, out=print):
 
 # ---------------------------------------------------------------- simulate
 def cmd_simulate(args, out=print):
+    synth = synth_module()
     blocks = synth.make_blocks(baud=float(args.baud), fs=float(args.fs),
                                block_bytes=int(args.block_bytes), blocks=int(args.blocks),
                                seed=int(args.seed))
@@ -256,6 +263,141 @@ def cmd_calibrate(args, out=print):
     return 0
 
 
+# ---------------------------------------------------------------- bench
+DEFAULT_LENGTHS = "48,50,51,52,54,256,512,1024,2048,4096,8192"
+DEFAULT_FREQS = "250000,500000,1000000,2000000"
+
+
+def _int_list(text, default):
+    raw = text or default
+    out = []
+    for part in str(raw).replace(" ", "").split(","):
+        if part:
+            out.append(int(part))
+    return out
+
+
+def _first_diff(left, right):
+    for index, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return index
+    return -1 if len(left) == len(right) else min(len(left), len(right))
+
+
+def _run_one(freq, length, repeat, loopback):
+    """跑一档：独立开一次 SPI、重复 N 次、核对长度（回环时核对内容）。"""
+    row = {"freq": freq, "length": length, "ok": False}
+    device = probe_hw.RealSpi(freq=freq, block_bytes=length)
+    calls, echo_ok, echo_bad, first = [], 0, 0, -1
+    try:
+        device.open()
+        expected = bytes(length)
+        for _ in range(int(repeat)):
+            begin = probe_hw.now_ns()
+            raw = bytes(device.write_read(expected, length) or b"")
+            calls.append((probe_hw.now_ns() - begin) / 1e6)
+            if len(raw) != length:
+                row["error"] = "length %d/%d" % (len(raw), length)
+                return row
+            if loopback:
+                if raw == expected:
+                    echo_ok += 1
+                else:
+                    echo_bad += 1
+                    if first < 0:
+                        first = _first_diff(raw, expected)
+        row.update(ok=True, repeat=int(repeat), echo_ok=echo_ok, echo_bad=echo_bad,
+                   first_diff=first, call_p50_ms=round(_percentile(calls, 0.5), 3),
+                   call_max_ms=round(max(calls), 3) if calls else None)
+    except Exception as exc:
+        row["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:70])
+    finally:
+        device.close()
+    return row
+
+
+def _row_line(row, loopback, repeat):
+    if not row.get("ok"):
+        return "%7d Hz  %5d B  FAIL  %s" % (row["freq"], row["length"], row.get("error"))
+    detail = ("回声一致 %d/%d" % (row["echo_ok"], repeat) if loopback
+              else "长度一致 %d/%d" % (repeat, repeat))
+    line = "%7d Hz  %5d B  OK    %s  调用 P50 %.3f ms" % (
+        row["freq"], row["length"], detail, row.get("call_p50_ms") or 0.0)
+    if row.get("first_diff", -1) >= 0:
+        line += "\n                         内容差异首字节位置 %d" % row["first_diff"]
+    return line
+
+
+def cmd_bench(args, out=print):
+    """台架长度/时钟扫描（规格 G1/G2 的软件侧）：等长、可重复、内容一致。
+
+    **每档都单独进程跑一次**：这块板子上同一个进程里换块长会把内核打挂
+    （48→50→51→52 复现过；同尺寸重复、只换一次、每档新开设备都试过，仍会崩），
+    所以一次给多档时本工具用子进程逐档执行，一档崩掉只影响那一档。
+
+    回环时发送什么就该收回什么，内容不一致会打印第一个不同的字节位置；
+    外部输入只能核对长度，内容由被测板决定。真实 SCK 仍要独立仪器或已知方波确认。
+    """
+    if not (args.loopback or args.external):
+        args._parser.error("bench 必须说明接线：--loopback 或 --external")
+    lengths = _int_list(args.lengths, DEFAULT_LENGTHS)
+    freqs = _int_list(args.freqs, DEFAULT_FREQS)
+    pairs = [(freq, length) for freq in freqs for length in lengths]
+    rows = []
+    try:
+        if args._one:
+            row = _run_one(pairs[0][0], pairs[0][1], args.repeat, args.loopback)
+            print("ROW " + json.dumps(row, ensure_ascii=False), flush=True)
+            return 0 if row["ok"] else 1
+        for freq, length in pairs:
+            if len(pairs) == 1:
+                row = _run_one(freq, length, args.repeat, args.loopback)
+            else:
+                row = _bench_in_child(args, freq, length, out)
+            rows.append(row)
+            out(_row_line(row, args.loopback, int(args.repeat)))
+            sys.stdout.flush()
+    finally:
+        summary = {"created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "mode": "loopback" if args.loopback else "external",
+                   "requested_freqs": freqs, "lengths": lengths, "repeat": int(args.repeat),
+                   "note": "每档独立进程；同进程换块长会崩板",
+                   "rows": rows}
+        if args.out:
+            os.makedirs(args.out, exist_ok=True)
+            with open(os.path.join(args.out, "bench.json"), "w", encoding="utf-8",
+                      newline="\n") as handle:
+                json.dump(summary, handle, ensure_ascii=False, indent=2)
+            out("明细：%s" % os.path.join(args.out, "bench.json"))
+    failed = [row for row in rows if not row.get("ok")]
+    if failed:
+        out("失败 %d 档；先按上面第一处 FAIL 排查（长度/接线/频率）" % len(failed))
+        return 1
+    out("全部通过：这只能说明长度与顺序稳定，采样率仍要独立仪器或已知方波确认")
+    return 0
+
+
+def _bench_in_child(args, freq, length, out=print):
+    """一档一个子进程：崩了只丢这一档。"""
+    import subprocess
+    command = [sys.executable, os.path.abspath(__file__), "bench",
+               "--loopback" if args.loopback else "--external",
+               "--freqs", str(freq), "--lengths", str(length),
+               "--repeat", str(args.repeat), "--_one"]
+    proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    text = proc.stdout.decode("utf-8", "replace")
+    for line in text.splitlines():
+        if line.startswith("ROW "):
+            try:
+                return json.loads(line[4:])
+            except ValueError:
+                break
+    reason = "子进程退出码 %s" % proc.returncode
+    if proc.returncode in (-11, 139):
+        reason = "进程崩溃（内核/驱动问题，这块长度不可用）"
+    return {"freq": freq, "length": length, "ok": False, "error": reason}
+
+
 # ---------------------------------------------------------------- analyze
 def cmd_analyze(args, out=print):
     """用原始块复算，不碰硬件、不读本机配置。"""
@@ -329,6 +471,17 @@ def build_parser():
     cal.add_argument("--out", default="", help="原始块与 calibration.json 输出目录")
     cal.add_argument("--calibration", default="", help="校准文件路径（不写 --out 时用）")
     cal.set_defaults(func=cmd_calibrate)
+
+    ben = sub.add_parser("bench", help="长度/时钟扫描：等长、可重复、回环时内容一致")
+    ben.add_argument("--loopback", action="store_true", help="B18 经 1k 接 B19（目标板断开）")
+    ben.add_argument("--external", action="store_true", help="B19 接外部信号（只能核对长度）")
+    ben.add_argument("--freqs", default=DEFAULT_FREQS,
+                     help="时钟列表，Hz 逗号分隔（默认 250000,500000,1000000,2000000）")
+    ben.add_argument("--lengths", default=DEFAULT_LENGTHS, help="块长列表，字节")
+    ben.add_argument("--repeat", type=int, default=10, help="每档重复次数（默认 10）")
+    ben.add_argument("--out", default="", help="bench.json 输出目录（可选）")
+    ben.add_argument("--_one", action="store_true", help=argparse.SUPPRESS)
+    ben.set_defaults(func=cmd_bench)
 
     ana = sub.add_parser("analyze", help="用已保存的原始块复算（不碰硬件）")
     ana.add_argument("dir", help="记录目录或其中的 probe 目录")

@@ -155,3 +155,54 @@ def test_timing_stats_reports_percentiles(tool):
     assert stats["gap_p50_ms"] == pytest.approx(7.232, abs=0.01)
     assert stats["throughput_hz"] == pytest.approx(8 * 4096 / 0.032768, rel=1e-3)
     assert stats["failed"] == 0 and stats["got_bytes"] == 3 * 4096
+
+
+def test_bench_single_length_inline(tool, monkeypatch, tmp_path, capsys):
+    device = probe_hw.FakeDevice(blocks=[{"raw": b"\x11" * 4096}])
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    out = str(tmp_path / "bench")
+    assert tool.main(["bench", "--external", "--freqs", "1000000", "--lengths", "48",
+                      "--repeat", "2", "--out", out]) == 0
+    printed = capsys.readouterr().out
+    assert "48 B" in printed and "OK" in printed
+    data = json.loads((Path(out) / "bench.json").read_text(encoding="utf-8"))
+    assert data["mode"] == "external"
+    assert [row["length"] for row in data["rows"]] == [48]
+    assert data["rows"][0]["ok"] and data["rows"][0]["echo_ok"] == 0
+
+
+def test_bench_multi_pairs_use_one_child_each(tool, monkeypatch, tmp_path, capsys):
+    """多档时逐档进子进程（板上同进程换块长会崩），这里替掉子进程核对汇总逻辑。"""
+    calls = []
+
+    def fake_child(args, freq, length, out=print):
+        calls.append((freq, length))
+        if length == 256:
+            return {"freq": freq, "length": length, "ok": False,
+                    "error": "进程崩溃（内核/驱动问题，这块长度不可用）"}
+        return {"freq": freq, "length": length, "ok": True, "repeat": int(args.repeat),
+                "echo_ok": 0, "echo_bad": 0, "first_diff": -1, "call_p50_ms": 1.0}
+
+    monkeypatch.setattr(tool, "_bench_in_child", fake_child)
+    out = str(tmp_path / "bench")
+    assert tool.main(["bench", "--external", "--freqs", "1000000,2000000",
+                      "--lengths", "48,256", "--repeat", "2", "--out", out]) == 1
+    assert calls == [(1000000, 48), (1000000, 256), (2000000, 48), (2000000, 256)]
+    printed = capsys.readouterr().out
+    assert "FAIL" in printed and "进程崩溃" in printed
+    data = json.loads((Path(out) / "bench.json").read_text(encoding="utf-8"))
+    assert len(data["rows"]) == 4
+    assert sum(1 for row in data["rows"] if row["ok"]) == 2
+
+
+def test_bench_detects_short_length(tool, monkeypatch, capsys):
+    device = probe_hw.FakeDevice(blocks=[{"raw": b"\x11" * 4096}], short_at=0, short_bytes=10)
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    assert tool.main(["bench", "--external", "--lengths", "256", "--repeat", "1"]) == 1
+    assert "FAIL" in capsys.readouterr().out
+
+
+def test_bench_needs_wiring(tool, no_hardware):
+    with pytest.raises(SystemExit) as info:
+        tool.main(["bench", "--lengths", "48"])
+    assert info.value.code == 2
