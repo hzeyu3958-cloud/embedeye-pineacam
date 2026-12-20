@@ -104,9 +104,15 @@ class BoardReset:
             return False
         try:
             device = self._pin()
-            device.value(RESET_LEVEL)              # 高电平：三极管导通，NRST 被拉低
-            self.sleep(self.hold_s)
-            device.value(IDLE_LEVEL)               # 回到低，板子开始跑
+            try:
+                device.value(RESET_LEVEL)          # 高电平：三极管导通，NRST 被拉低
+                self.sleep(self.hold_s)
+            finally:
+                try:
+                    device.value(IDLE_LEVEL)       # 中途出错也要松开：停在高位等于一直按着复位
+                except Exception as exc:
+                    log.warning("复位脚回低失败，再写一次：%s", exc)
+                    device.value(IDLE_LEVEL)
             self.sleep(self.settle_s)
             self.count += 1
             self.error = ""
@@ -117,6 +123,16 @@ class BoardReset:
             self._device = None                    # 下次重新初始化，别卡在坏状态
             log.warning("%s", self.error)
             return False
+
+    def release(self):
+        """应用退出前调用：把复位脚放回低电平。从没复位过（引脚没初始化）就一个引脚都不碰。"""
+        device, self._device = self._device, None
+        if device is None:
+            return
+        try:
+            device.value(IDLE_LEVEL)
+        except Exception as exc:
+            log.warning("释放复位脚失败：%s", exc)
 
     def wait_boot(self, snapshot, before="", timeout=DEFAULT_BOOT_WAIT_S, interval=0.1,
                   should_continue=None, clock=None):

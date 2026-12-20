@@ -376,3 +376,55 @@ def test_tool_buttons_fit_both_screens(monkeypatch, tmp_path, screen):
             assert chip.x + chip.w <= probe.x
     finally:
         app.asr.close()
+
+
+# ---------------------------------------------------------------- 没有可用校准时的预览页
+def test_uncalibrated_preview_says_selfcheck_not_unavailable(monkeypatch, tmp_path):
+    """没有可用校准时按钮照样能用（波形 + 接线自检）：预览页不能写「不可用」，还得把接线写清楚。"""
+    app = build_app(monkeypatch, tmp_path, calibration=False)
+    try:
+        note = app.probe_note()
+        assert "校准" in note and "不可用" not in note
+        assert "接线自检" in note and "不报数值" in note
+        assert "PA9" in note and "B19" in note
+        app.client.key = "test-key"               # 没配 Key 时提示区优先显示 Key 的提醒
+        app.draw_preview()
+        drawn = [entry[1][2] for entry in app.ui.canvas.calls if entry[0] == "string"]
+        assert any(text.startswith("波形/串口分析没有可用校准") for text in drawn)
+    finally:
+        app.asr.close()
+
+
+@pytest.mark.parametrize("screen", ["480x640", "640x480"])
+def test_uncalibrated_preview_note_fits_notice_area(monkeypatch, tmp_path, screen):
+    """提示区只够三行，再往下就压到快捷按钮。
+
+    测试桩把每个字都算成 11px，估不准；这里按真字体算：中文 22px、西文约 11px，再乘 0.7。
+    """
+    monkeypatch.setenv("PINEACAM_FAKE_SCREEN", screen)
+    app = build_app(monkeypatch, tmp_path, calibration=False)
+    try:
+        text = app.probe_note()
+        wide = sum(1 for ch in text if ord(ch) > 0x2E7F)
+        width = (wide * 22 + (len(text) - wide) * 11) * 0.7
+        lines = -(-width // (app.w - 24))
+        assert lines <= 3, (screen, width, lines)
+    finally:
+        app.asr.close()
+
+
+def test_capture_failure_shows_which_pin_failed(probe_app):
+    """引脚复用失败：结果页写明哪个引脚，而不是原因码。"""
+    class PinmapFail:
+        def open(self):
+            raise probe_hw.ProbeError("pinmap", "引脚 B20 复用成 SPI2_SCK 失败：busy")
+
+        def close(self):
+            pass
+
+    probe_app.probe.device_factory = PinmapFail
+    probe_app.on_probe()
+    result = run_until_done(probe_app)
+    assert (result["status"], result["reason"]) == ("error", "pinmap")
+    items = " ".join(text for text, _c, _s in probe_app.probe_items())
+    assert "引脚 B20" in items and "pinmap" not in items

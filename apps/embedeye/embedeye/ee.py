@@ -194,9 +194,10 @@ class EmbedEyeApp:
             runner = probe_hw.ProbeRunner.from_config(self.cfg)
         except Exception as exc:                     # 配置写错也不能让应用起不来
             log.warning("探针没起来: %s", exc)
-            runner = probe_hw.ProbeRunner(calibration_error="calibration_invalid")
-        log.info("探针：%s", "可用" if runner.enabled else
-                 "不可用（%s）" % probe_mod.reason_text(runner.calibration_error))
+            runner = probe_hw.ProbeRunner(calibration_error="calibration_invalid",
+                                          calibration_message="探针配置读不出来：%s" % str(exc)[:100])
+        detail = runner.calibration_message or probe_mod.reason_text(runner.calibration_error)
+        log.info("探针：%s", "可用" if runner.enabled else "没有可用校准，只做接线自检（%s）" % detail)
         return runner
 
     def using_test_image(self):
@@ -393,13 +394,17 @@ class EmbedEyeApp:
         self.probe_dir = ""
 
     def probe_note(self):
-        """预览页的一行提示：探针不可用时说清为什么，可用时给接线。"""
+        """预览页的一行提示：不能采集时说清为什么；没有可用校准时说明只做接线自检，并把接线写上。"""
         runner = self.probe
         if runner is None:
             return ""
+        if not runner.capture_enabled:
+            return "波形/串口分析不可用：%s" % probe_mod.reason_text(runner.calibration_error)
         if not runner.enabled:
-            return "波形/串口分析不可用：%s" % probe_mod.reason_text(
-                runner.calibration_error)
+            # 开关打开但没有可用校准：波形和接线自检照样有，只是不报数值。
+            # 具体原因（缺文件、未核验、板卡不符）点按钮后在结果页上给，这里不挤。
+            return ("波形/串口分析没有可用校准：只画波形、做接线自检，不报数值。"
+                    "接线 PA9 经 1 kΩ → B19，两边共地，只用 3.3 V。")
         return ""
 
     def on_probe(self, kind="scope"):
@@ -450,7 +455,7 @@ class EmbedEyeApp:
         except Exception as exc:
             log.exception("探针流程异常")
             if self.alive(job):
-                self._fail(f"测串口失败：{type(exc).__name__}: {str(exc)[:70]}", job)
+                self._fail(f"波形/串口分析失败：{type(exc).__name__}: {str(exc)[:70]}", job)
 
     def _explain_probe(self, job, question):
         """可选：把当次摘要交给模型解释。模型不可用时保留本地测量值。"""
@@ -849,7 +854,7 @@ class EmbedEyeApp:
         elif self.serial_hint():
             ui.paragraph(12, y, self.w - 24, self.serial_hint(), AMBER, 0.78)
         elif self.probe_note():
-            ui.paragraph(12, y, self.w - 24, self.probe_note(), AMBER, 0.74)
+            ui.paragraph(12, y, self.w - 24, self.probe_note(), AMBER, 0.7)
         elif self.probe is not None:
             # 探针是可用的：把接线说清楚，学生不会去接 B18/B20/B21
             ui.paragraph(12, y, self.w - 24,
@@ -1117,7 +1122,7 @@ class EmbedEyeApp:
         decoded = [(block.get("index"), probe_mod.preview_text(block.get("frames"), 96))
                    for block in self.probe_blocks if block.get("frames")]
         if decoded:
-            items.append(("解出的字节（本地显示，不上传模型、不入记录）", AMBER, 0.72))
+            items.append(("解出的字节（本地显示，不上传模型）", AMBER, 0.72))
             for index, text in decoded[:2]:
                 items.append(("块 %s：%s" % (index, text), FG, 0.72))
         if summary.get("status") == "ok":
@@ -1257,6 +1262,9 @@ class EmbedEyeApp:
                     self.listener.stop()
                 if self.serial is not None:
                     self.serial.stop()
+                release = getattr(self.reset, "release", None)
+                if release is not None:
+                    release()                   # 复位脚放回低电平，别把目标板一直按在复位里
                 self.close_camera()
                 self.asr.close()
                 self.ui.close()

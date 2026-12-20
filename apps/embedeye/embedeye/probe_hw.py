@@ -351,9 +351,11 @@ class ProbeRunner:
 
     def __init__(self, calibration=None, calibration_error="", device_factory=None,
                  block_bytes=None, max_blocks=MAX_BLOCKS, budget_s=BUDGET_S,
-                 clock=time.monotonic, board="", software="", capture_enabled=True):
+                 clock=time.monotonic, board="", software="", capture_enabled=True,
+                 calibration_message=""):
         self.calibration = calibration if calibration is not None else {}
         self.calibration_error = calibration_error
+        self.calibration_message = calibration_message   # 出错处写好的具体原因（带引脚名、板卡名），给界面用
         # 开关打开但没校准：仍可采原始块做「接线自检」，只是不给任何数值
         self.capture_enabled = bool(capture_enabled)
         self.device_factory = device_factory or self._default_device
@@ -375,7 +377,8 @@ class ProbeRunner:
                                software=cfg.get("ee_probe_software", ""))
         except ProbeError as exc:
             log.warning("探针校准不可用：%s", exc.message)
-            return cls(calibration_error=exc.reason, device_factory=device_factory)
+            return cls(calibration_error=exc.reason, calibration_message=exc.message,
+                       device_factory=device_factory)
         return cls(calibration=calibration, device_factory=device_factory)
 
     def _default_device(self):
@@ -388,8 +391,7 @@ class ProbeRunner:
 
     def unavailable_measurement(self):
         reason = self.calibration_error or "calibration_missing"
-        message = ("探针未启用（ee_probe_enabled=false）" if reason == "disabled"
-                   else probe.reason_text(reason))
+        message = self.calibration_message or probe.reason_text(reason)
         out = {"schema": probe.SCHEMA, "algorithm": probe.ALGORITHM, "source": "",
                "kind": "uart", "status": "error", "reason": reason, "message": message,
                "used_blocks": [], "values": {},
@@ -422,7 +424,8 @@ class ProbeRunner:
             measurement = probe.measure_uart(blocks, self.calibration)
         if capture["status"] in ("cancelled", "timeout", "error") \
                 and measurement.get("status") != "ok":
-            measurement = self._as_failure(measurement, capture.get("reason") or "device_error")
+            measurement = self._as_failure(measurement, capture.get("reason") or "device_error",
+                                            capture.get("message") or "")
         measurement["capture"] = {"status": capture["status"],
                                   "reason": capture.get("reason", ""),
                                   "elapsed_s": capture.get("elapsed_s", 0.0),
@@ -447,11 +450,12 @@ class ProbeRunner:
         return out
 
     @staticmethod
-    def _as_failure(measurement, reason):
+    def _as_failure(measurement, reason, message=""):
+        """采集没跑完：清空数值，只留原因。message 是采集层写好的具体原因（哪个引脚、哪块板），没有才用通用文案。"""
         out = {"schema": probe.SCHEMA, "algorithm": probe.ALGORITHM,
                "source": measurement.get("source", ""), "kind": "uart",
                "status": "not_checked" if reason in ("cancelled", "timeout") else "error",
-               "reason": reason, "message": probe.reason_text(reason),
+               "reason": reason, "message": message or probe.reason_text(reason),
                "used_blocks": [], "values": {},
                "quality": measurement.get("quality", {})}
         return out

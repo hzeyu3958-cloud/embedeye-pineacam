@@ -5,6 +5,7 @@
 """
 import json
 import os
+import re
 import threading
 import time
 
@@ -349,3 +350,95 @@ def test_runner_reports_unsafe_length_instead_of_measuring():
     assert result["measurement"]["values"] == {}
     assert "崩溃" in result["summary"]["message"]
     assert result["capture"]["status"] == "error"
+
+
+# ---------------------------------------------------------------- 原因码都有给人看的文案
+# 代码里实际会报出的原因码。少一条文案，屏幕上就会直接出现英文键名（2026-12-20 上板前查出过 7 条）。
+EMITTED_REASONS = (
+    "disabled", "pinmap", "busy", "cancelled", "timeout", "device_error", "short_read",
+    "unsafe_block_length", "calibration_missing", "calibration_invalid",
+    "calibration_synthetic", "calibration_unverified", "calibration_time_order",
+    "calibration_board", "calibration_software", "no_candidate",
+)
+# 原因码在源码里出现的位置：ProbeError("…")、calibration_error="…"、"reason": "…"、"error": "…"、fail(状态, "…")
+REASON_SITE = re.compile(
+    r'(?:ProbeError\(\s*|calibration_error=\s*|"reason":\s*|"error":\s*'
+    r'|fail\("(?:error|not_checked)",\s*)"([a-z]+(?:_[a-z_]+)?)"')
+
+
+@pytest.mark.parametrize("reason", EMITTED_REASONS)
+def test_emitted_reason_has_user_facing_text(reason):
+    text = probe.reason_text(reason)
+    assert text != reason
+    assert any("\u4e00" <= ch <= "\u9fff" for ch in text), text
+
+
+def test_reason_codes_in_sources_have_text():
+    """以后新加原因码忘了写文案，这条会报出来，不用等上板才看见英文键名。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    found = set()
+    for name in ("apps/embedeye/embedeye/probe.py", "apps/embedeye/embedeye/probe_hw.py",
+                 "apps/embedeye/embedeye/ee.py", "tools/spi_probe.py"):
+        with open(os.path.join(root, name), encoding="utf-8") as handle:
+            found.update(REASON_SITE.findall(handle.read()))
+    assert {"pinmap", "disabled", "calibration_synthetic"} <= found       # 扫描本身没失效
+    for reason in found:
+        assert probe.reason_text(reason) != reason, reason
+
+
+# ---------------------------------------------------------------- 具体原因要传到界面
+def test_disabled_probe_reads_as_text_not_key():
+    result = probe_hw.ProbeRunner(calibration_error="disabled", capture_enabled=False).measure()
+    assert "探针未启用" in result["measurement"]["message"]
+    assert "探针未启用" in result["summary"]["lines"][0]
+
+
+def test_pinmap_failure_reaches_result_with_pin_name():
+    """引脚复用失败：结果页要看到是哪个引脚，而不是原因码。"""
+    class PinmapFail:
+        def open(self):
+            raise probe_hw.ProbeError("pinmap", "引脚 B20 复用成 SPI2_SCK 失败：busy")
+
+        def close(self):
+            pass
+
+    runner = probe_hw.ProbeRunner(calibration=synth.calibration(source="hardware"),
+                                  device_factory=PinmapFail)
+    result = runner.measure()
+    measurement = result["measurement"]
+    assert (measurement["status"], measurement["reason"]) == ("error", "pinmap")
+    assert measurement["message"] == "引脚 B20 复用成 SPI2_SCK 失败：busy"
+    assert result["summary"]["message"] == measurement["message"]
+    assert result["summary"]["lines"][0] == "未检查：%s" % probe.reason_text("pinmap")
+    assert "引脚复用失败" in result["summary"]["lines"][0]      # 给模型/命令行的 lines 用通用说法
+
+
+def _rewrite(path, calibration, **changes):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(dict(calibration, **changes), handle)
+    return path
+
+
+def test_rejected_calibration_keeps_its_explanation(tmp_path):
+    """校准被拒的几种常见原因：界面给具体原因，不会退化成原因码。"""
+    path, calibration = hardware_calibration(tmp_path)
+
+    runner = probe_hw.ProbeRunner.from_config(
+        {"ee_probe_enabled": True, "ee_probe_calibration": path, "ee_probe_board": "other-board"})
+    assert (runner.enabled, runner.calibration_error) == (False, "calibration_board")
+    assert runner.measure()["measurement"]["message"] == \
+        "校准是为 board=maixcam2 做的，和当前 other-board 不一致"
+
+    _rewrite(path, calibration, verified=False)
+    runner = probe_hw.ProbeRunner.from_config({"ee_probe_enabled": True,
+                                               "ee_probe_calibration": path})
+    assert runner.calibration_error == "calibration_unverified"
+    result = runner.measure()
+    assert result["measurement"]["message"] == "校准未核验：缺独立时基或参考方波证据"
+    assert "未核验" in result["summary"]["lines"][0]
+
+    _rewrite(path, calibration, source="synthetic")
+    runner = probe_hw.ProbeRunner.from_config({"ee_probe_enabled": True,
+                                               "ee_probe_calibration": path})
+    assert runner.calibration_error == "calibration_synthetic"
+    assert "模拟校准" in runner.measure()["summary"]["message"]

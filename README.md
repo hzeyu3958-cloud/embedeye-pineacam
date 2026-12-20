@@ -1,4 +1,5 @@
 # EmbedEye 实验助教
+<img width="1440" height="797" alt="06fc0204f1ee3b03eeb45ec9231489e5" src="https://github.com/user-attachments/assets/c3e7d5d1-4d0f-449e-8719-418b1cacc2e3" />
 
 松果CAM（Sipeed MaixCAM2，MaixPy 4.12.6）上的实验助教：把开发板和代码放到镜头前，用嘴问一句，
 它看画面、读目标板串口、查本地知识库，当场给出结论、原因和检查步骤，还能把这次问答整理成学习笔记。
@@ -28,7 +29,7 @@ EmbedEye 把这一步交给摄像头和话筒，学生自己就能问：
 
 ## 当前状态（验证边界）
 
-电脑端 `python -m pytest tests -q` 现在 279 条全过，但 `maix` 全是桩，**这些测试没有一条上过真机**。
+电脑端 `python -m pytest tests -q` 现在 347 条全过，但 `maix` 全是桩，**这些测试没有一条上过真机**。
 
 | 部分 | 验证到哪一步 |
 |---|---|
@@ -52,7 +53,7 @@ EmbedEye 把这一步交给摄像头和话筒，学生自己就能问：
 
 ## 怎么用
 
-**用法**：首页点「EmbedEye 实验助教」→ 对准要问的东西 → 点「提问」说出问题（说完停顿一下自动结束），或点四个快捷按钮（接线检查 / 报错分析 / 代码解释 / 下一步），串口乱码时点最右边的「测串口」→ 屏幕分页显示「结论、可能原因、检查步骤」，同时口播结论 → 点「再问」继续追问 → 点「笔记」把本次问答整理成学习笔记（存在板子 `/maixapp/apps/embedeye/data/notes/`）。
+**用法**：首页点「EmbedEye 实验助教」→ 对准要问的东西 → 点「提问」说出问题（说完停顿一下自动结束），或点四个快捷按钮（接线检查 / 报错分析 / 代码解释 / 下一步）；打开信号探针（`ee_probe_enabled`）后，串口乱码时还可以点最右边的「波形」「串口分析」→ 屏幕分页显示「结论、可能原因、检查步骤」，同时口播结论 → 点「再问」继续追问 → 点「笔记」把本次问答整理成学习笔记（存在板子 `/maixapp/apps/embedeye/data/notes/`）。
 
 两个设计成语音直接触发的入口：说**“帮我检查一下这块板”**做整板体检；手指着一个元件问**“这是什么、接哪”**做元件识别。这条语音链路还没上真机（见上面的「当前状态」）；验证时先用快捷按钮走同一条诊断路径。
 
@@ -186,6 +187,15 @@ python tools/board.py run --app embedeye --speak 0                # 只出字不
 
 板上日志：`/tmp/embedeye.log`、`/tmp/pineacam_eye.log`。`--ee-image` 的路径不要以 `/` 开头（Git Bash 会把它转成 Windows 路径）。
 
+## 往 GitHub 推
+
+```bash
+python tools/gh_api_push.py        # 需要 gh 已登录；把本地整棵树经 REST API 推到 main
+```
+
+本地和远端的提交 SHA 是两套（远端提交是按本地内容重建的），所以不用 `git push`，也不要 `git pull`。
+远端如果有本地没有的内容（比如在网页上直接改过文件），工具会停下并提示；确认要覆盖再加 `--force`。
+
 ## 配置（板上 `/root/pineacam/config.json`）
 
 | 字段 | 默认 | 说明 |
@@ -201,7 +211,7 @@ python tools/board.py run --app embedeye --speak 0                # 只出字不
 | `volume` | 80 | 软件音量 0–100 |
 | `speak` | true | 是否语音播报 |
 | `ee_probe_enabled` | false | 信号探针开关；关闭时不初始化 SPI、不读校准文件 |
-| `ee_probe_calibration` | 空 | 探针校准文件；空 = 未校准，点按钮只报“未检查” |
+| `ee_probe_calibration` | 空 | 探针校准文件；空 = 没有可用校准：只画波形、做接线自检，不报数值 |
 
 ## 板端约定（都已遵守）
 

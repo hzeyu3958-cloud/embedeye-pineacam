@@ -237,3 +237,45 @@ def test_calibrate_rejects_nonuniform_square(tool, monkeypatch, tmp_path, capsys
                       "--square-calibration", "--time-order-verified",
                       "--out", str(tmp_path / "cal")]) == 1
     assert "不一样长" in capsys.readouterr().out
+
+
+def test_calibrate_rejects_square_that_disagrees_with_requested_clock(tool, monkeypatch, tmp_path,
+                                                                       capsys):
+    """串口连续发 0x55 也是「逐周期等长」的方波：折算出的采样率离请求时钟太远，不能签。"""
+    device = probe_hw.FakeDevice(blocks=synth.make_blocks(text=b"U" * 2000, baud=9600.0, blocks=1))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    out = str(tmp_path / "cal")
+    assert tool.main(["calibrate", "--external", "--square-hz", "1000", "--square-calibration",
+                      "--time-order-verified", "--out", out]) == 1
+    printed = capsys.readouterr().out
+    assert "逐周期等长" in printed                    # 「等长」这一关它是过了的
+    assert "请求时钟" in printed and "不写校准文件" in printed
+    assert not (Path(out) / "calibration.json").exists()
+
+
+@pytest.mark.parametrize("freq, exit_code", [(1200.0, 0), (1400.0, 1)])
+def test_calibrate_clock_skew_bound(tool, monkeypatch, tmp_path, freq, exit_code):
+    """上限留得宽（25%），只挡「接错信号」这种粗错：偏 17% 照常签发，偏 29% 拒绝。"""
+    device = probe_hw.FakeDevice(blocks=square_wave(freq=freq))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    out = str(tmp_path / "cal")
+    code = tool.main(["calibrate", "--loopback", "--square-hz", "1000", "--square-calibration",
+                      "--time-order-verified", "--out", out])
+    assert code == exit_code
+    assert (Path(out) / "calibration.json").exists() == (exit_code == 0)
+
+
+def test_calibrate_saves_raw_blocks_as_evidence(tool, monkeypatch, tmp_path):
+    """校准的证据要留下来：原始块 + 校准快照，以后能复算这个采样率是怎么来的。"""
+    device = probe_hw.FakeDevice(blocks=square_wave(freq=1000.0))
+    monkeypatch.setattr(tool.probe_hw, "RealSpi", lambda **kwargs: device)
+    out = str(tmp_path / "cal")
+    assert tool.main(["calibrate", "--loopback", "--square-hz", "1000", "--square-calibration",
+                      "--time-order-verified", "--out", out]) == 0
+    meta = json.loads((Path(out) / "probe" / "meta.json").read_text(encoding="utf-8"))
+    assert len(meta["blocks"]) == 30                 # --blocks 默认 30
+    assert (Path(out) / "probe" / meta["blocks"][0]["file"]).stat().st_size == probe_hw.BLOCK_BYTES
+    assert meta["calibration"]["source"] == "known_square"
+    assert meta["calibration"]["verified"] is True
+    measurement = json.loads((Path(out) / "probe" / "measurement.json").read_text(encoding="utf-8"))
+    assert measurement["uniform"] is True and measurement["periods"] > 0

@@ -47,17 +47,24 @@ FRAME_BITS = 10                # 起始位 + 8 数据位 + 停止位
 
 # 证据不足/系统异常时的机器可读原因 + 中文提示。顺序即「挑最有用的一条报给用户」的优先级。
 REASON_TEXT = {
+    "disabled": "探针未启用（ee_probe_enabled=false）",
     "calibration_missing": "没有校准文件：探针要先做一次校准，未校准不报数",
     "calibration_invalid": "校准文件不完整或数值不合法",
     "calibration_mode": "校准的 SPI 模式不是 0（本探针只支持模式 0）",
     "calibration_bits": "校准的位宽不是 8 位",
     "calibration_mismatch": "这次采到的块长与校准的块长不一致，校准不适用",
+    "calibration_synthetic": "这是模拟校准，不能用于真机测量",
+    "calibration_unverified": "校准未核验：缺独立时基或参考方波证据，不报数",
+    "calibration_time_order": "校准没有核对外部时间顺序，不报数",
+    "calibration_board": "校准不是为这块板子做的，不报数",
+    "calibration_software": "校准不是为当前软件版本做的：镜像或 MaixPy 升级后要重新校准",
     "no_blocks": "这次没有采到任何数据块",
     "acquisition_failed": "采集出错：读到的块都有传输错误，不能补零",
     "busy": "探针正忙：上一次采集还没结束",
     "cancelled": "已取消，这次不留测量值",
     "timeout": "采集超时（预算 5 秒），这次不留测量值",
     "device_error": "采集设备报错，检查 SPI 是否被占用、接线是否松动",
+    "pinmap": "探针引脚复用失败：检查 B18/B19/B20/B21 有没有被别的功能占用",
     "short_read": "读回的字节数少于请求长度（短读），这块不能用",
     "length_mismatch": "读回的字节数与声明不一致，这块不能用",
     "short_block": "块太短，装不下一个完整帧：调大块长或换更低的候选速率",
@@ -77,6 +84,7 @@ REASON_TEXT = {
     "repetitive_pattern": "整块只有重复的同一个字节（台架刺激），不能单独当作应用侧有效日志",
     "implausible_text": "解出来的内容不像正常日志文本，可能是误判",
     "unsupported_order": "校准里的采样位序不是 msb/lsb",
+    "no_candidate": "没有可用的候选速率，这次不给数值",
     "no_measurement": "没有测量结果",
 }
 
@@ -236,6 +244,9 @@ def _text_quality(frames):
     text = data.decode("utf-8", "replace")
     if not text:
         return False, 0.0, False
+    # 注意：这里刻意不把 U+FFFD 算作坏字符。块的开头是半截帧，解码器要先「对上帧」，开头十几帧
+    # 会解成乱码（电脑上用偏标称 1% 的发送端样本试过）；把它们都算坏，这一块就会被整块判掉，
+    # 结果从「测到」变成「未检查」。要收紧，得先让解码器丢掉每块开头没对上帧的那一段。
     printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
     ratio = printable / len(text)
     repetitive = len(set(data)) <= 1

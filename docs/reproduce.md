@@ -30,7 +30,7 @@ pip install -r requirements.txt
 python -m pytest tests -q
 ```
 
-预期全部通过（当前 151 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
+预期全部通过（当前 347 条）。测试用 `tests/fake_maix/` 的桩代替摄像头、屏幕和触摸，
 所以 `apps/embedeye` 的整个流程——录音、拍照、路由、检索、请求、解析、落盘、串口、复位——
 都能在电脑上跑。**注意：这些测试都没有上真机**，`maix` 是假的。
 
@@ -45,6 +45,10 @@ python -m pytest tests/test_t7_identify.py -q     # 指着问：路由不抢已�
 python -m pytest tests/test_t8_firmware.py -q     # 固件真编译（要 arm-none-eabi-gcc，没装就跳过）
 python -m pytest tests/test_t9_reset.py -q        # 自动复位：电平极性、等新 [boot]、等 5 秒、重拍、两次结果、结论措辞
 python -m pytest tests/test_t10_watch.py -q       # 主动发现：串口异常自己提示并念出来、录音前先停播、不刷屏
+python -m pytest tests/test_probe_decode.py -q    # 信号探针：盲测精度，以及各种「不该报数」的拒绝用例
+python -m pytest tests/test_probe_hw.py -q        # 探针采集层：互斥/预算/取消、校准核验、每个原因码都有文案
+python -m pytest tests/test_probe_app.py -q       # 探针界面：按钮、语音、没有校准时照样做接线自检
+python -m pytest tests/test_probe_tools.py -q     # tools/spi_probe.py：模拟、校准拒签、留存证据
 python tools/test_kb.py                           # 知识库检索自测
 ```
 
@@ -272,7 +276,7 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
 
 | 检查项 | 命令 | 期望 |
 |---|---|---|
-| 电脑端流程 | `python -m pytest tests -q` | 全部通过（151 条） |
+| 电脑端流程 | `python -m pytest tests -q` | 全部通过（347 条） |
 | 固件能编过 | `python tools/fw_compile_check.py` | 12 个 FAULT_ID 全编过、零警告 |
 | 知识库 | `python tools/test_kb.py` | 检索命中列表与改动前一致 |
 | 回放 | `python tools/replay.py samples/records/<目录>` | 「与 answer.json 完全一致」 |
@@ -292,5 +296,5 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
    复查时相机多久才出图（`PHOTO_WAIT_S=3s`）、1.2 秒曝光够不够白平衡、主动播报会不会被环境噪音盖住，
    都得实测再定。语音这一轮也有改动（提问前先停掉播报，免得被自己录进去），同样只在电脑端测过。
 
-这五件事没做完之前，仓库里能验证的只有电脑端流程：151 条测试、固件离线编译、知识库自测、回放逻辑。
+这五件事没做完之前，仓库里能验证的只有电脑端流程：347 条测试、固件离线编译、知识库自测、回放逻辑。
 上真机先确认三件事：串口能读到数据、复位能让板子重启、体检结果和实物对得上。三件都通了再拍视频。

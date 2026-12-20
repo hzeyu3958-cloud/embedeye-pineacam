@@ -548,3 +548,63 @@ def test_fault_that_survives_the_reset_is_not_called_temporary_normal(board_app)
     prompt = board_app.client.prompts[1]
     assert "故障仍然存在" in prompt
     assert "暂时正常，复位前出现过" not in prompt, "这种情况不该让模型写“暂时正常”"
+
+
+# ---------------------------------------------------------------- 出错也要松开复位脚
+def _flaky_reset(make_device):
+    class Gpio(FakeGpio):
+        def GPIO(self, name, mode):
+            device = make_device(name, mode)
+            self.devices.append(device)
+            return device
+
+    gpio = Gpio()
+    reset = board_reset.BoardReset("A23", gpio_module=gpio, pinmap_module=FakePinmap(),
+                                   sleep=lambda _s: None, settle_s=0)
+    return gpio, reset
+
+
+def test_pulse_failure_still_returns_pin_to_idle():
+    """给高那一步出错也必须回低：停在高位等于把目标板一直按在复位里。"""
+    class StuckHigh(FakeDevice):
+        def value(self, level=None):
+            if level == board_reset.RESET_LEVEL:
+                raise OSError("驱动报错")
+            return FakeDevice.value(self, level)
+
+    gpio, reset = _flaky_reset(StuckHigh)
+    assert reset.pulse() is False
+    assert "复位失败" in reset.error
+    assert reset.count == 0
+    assert gpio.devices[0].values[-1] == board_reset.IDLE_LEVEL
+
+
+def test_pulse_retries_returning_to_idle():
+    """回低那一步偶发出错：再写一次，引脚不能停在高位。脉冲已经给过，回低成功就算成功。"""
+    class FailFirstLow(FakeDevice):
+        failed = False
+
+        def value(self, level=None):
+            if level == board_reset.IDLE_LEVEL and self.values and not self.failed:
+                self.failed = True
+                raise OSError("第一次回低失败")
+            return FakeDevice.value(self, level)
+
+    gpio, reset = _flaky_reset(FailFirstLow)
+    assert reset.pulse() is True
+    assert reset.error == "" and reset.count == 1
+    assert gpio.devices[0].values == [board_reset.IDLE_LEVEL, board_reset.RESET_LEVEL,
+                                      board_reset.IDLE_LEVEL]
+
+
+def test_release_puts_pin_back_to_idle_only_if_it_was_used():
+    """退出应用时放回低电平；从没复位过就一个引脚都不碰。"""
+    gpio = FakeGpio()
+    reset = board_reset.BoardReset("A23", gpio_module=gpio, pinmap_module=FakePinmap(),
+                                   sleep=lambda _s: None, settle_s=0)
+    reset.release()
+    assert gpio.devices == []
+    assert reset.pulse() is True
+    reset.release()
+    reset.release()                                   # 重复调用没有副作用
+    assert gpio.devices[0].values == [0, 1, 0, 0]

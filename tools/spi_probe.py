@@ -201,6 +201,9 @@ def cmd_capture(args, out=print):
 
 
 # ---------------------------------------------------------------- calibrate
+MAX_CLOCK_SKEW = 0.25   # 折算采样率与请求时钟的最大相对偏差；差太多说明 B19 上不是那个已知方波
+
+
 def cmd_calibrate(args, out=print):
     """量一次采样率，写校准文件。没有独立仪器就不签正式校准。"""
     if not (args.loopback or args.external):
@@ -222,6 +225,7 @@ def cmd_calibrate(args, out=print):
 
     measured = float(args.reference_hz or 0)
     evidence = []
+    report = {}                       # 存档时写进 measurement.json 的方波核验结果
     source = "hardware"
     note = "独立仪器实测 SCK"
     if args.square_hz:
@@ -233,13 +237,22 @@ def cmd_calibrate(args, out=print):
         if square["status"] != "ok":
             out("已知方波核验失败：%s" % square["message"])
             return 1
+        report = square
         derived = square["period_samples"] * float(args.square_hz)
+        deviation = 100.0 * (derived / float(args.freq) - 1.0) if args.freq else -100.0
         out("已知方波：标称 %d Hz，量到 %.3f 点/周期（占空比 %.1f%%，%d 个周期）"
-            "→ 折算采样率 %.0f Hz"
+            "→ 折算采样率 %.0f Hz（请求 %d Hz，偏差 %+.1f%%）"
             % (args.square_hz, square["period_samples"], square["duty"] * 100,
-               square["periods"], derived))
+               square["periods"], derived, args.freq, deviation))
         out("逐周期等长：最大极差 %.2f%%（阈值 %.1f%%）"
             % (square["max_spread"] * 100, probe.MAX_SQUARE_SPREAD * 100))
+        if abs(deviation) > MAX_CLOCK_SKEW * 100:
+            # 「逐周期等长」只说明它是个稳定的周期信号：串口连续发 0x55 也能过这一关。
+            # SPI 主机的实际时钟不会离请求值太远，差这么多就是接错脚，或者 --square-hz 填错了。
+            out("折算采样率和请求时钟差了 %.0f%%（上限 %.0f%%）：B19 上多半不是那个已知方波，"
+                "不写校准文件。查接线，核对 --square-hz"
+                % (abs(deviation), MAX_CLOCK_SKEW * 100))
+            return 1
         evidence.append("square-%dHz" % args.square_hz)
         if args.square_calibration:
             if not args.time_order_verified:
@@ -268,6 +281,14 @@ def cmd_calibrate(args, out=print):
     if not path:
         path = os.path.join(ROOT, "data", "calibration", "spi2-%dk.json" % round(measured / 1000.0))
     probe_hw.save_calibration(path, calibration)
+    if args.out:
+        # 证据和校准文件放在一起：原始块 + 校准快照，以后能复算「这个采样率是怎么来的」
+        saved = records.save_probe(args.out, capture, report, calibration=calibration,
+                                   question="采样率校准",
+                                   request_id="calibration-%d" % int(args.freq or 0))
+        if not saved.get("ok"):
+            out("原始块没存下来（%s）：校准文件已写，但这次校准没有留下证据"
+                % saved.get("error", ""))
     out("实测采样率 %.1f Hz（请求 %d Hz，偏差 %+.3f%%)"
         % (measured, args.freq, 100.0 * (measured - args.freq) / args.freq))
     out("校准文件：%s（verified=%s，time_order_verified=%s）"

@@ -32,7 +32,7 @@ DEFAULTS = {
     "ee_reset_recheck_s": 5.0,             # 见到 [boot] 后再等这么久才复查；F06 要 3 秒才进 HardFault
     # 单路信号探针（测目标板 PA9 的实际波特率）：默认关闭，关闭时不初始化 SPI、不读校准文件
     "ee_probe_enabled": False,
-    "ee_probe_calibration": "",            # 校准文件路径；空 = 没有校准，探针只报「未检查」
+    "ee_probe_calibration": "",            # 校准文件路径；空 = 没有可用校准：只画波形、做接线自检，不报数值
     "ee_probe_board": "",                  # 可选：核对校准是不是这块板做的
     "ee_probe_software": "",               # 可选：镜像/软件版本，变了就要重新校准
     "camera": [640, 480],
@@ -78,7 +78,7 @@ def load(path=None):
         cfg["ee_serial"] = as_bool(os.environ["PINEACAM_EE_SERIAL"])
     if os.environ.get("PINEACAM_EE_SERIAL_AUTO_BAUD") is not None:   # 采 F01 时置 0，别把乱码洗掉
         cfg["ee_serial_auto_baud"] = as_bool(os.environ["PINEACAM_EE_SERIAL_AUTO_BAUD"])
-    env_probe = os.environ.get("PINEACAM_EE_PROBE_ENABLED")  # 探针开关：默认关，开了还要有校准
+    env_probe = os.environ.get("PINEACAM_EE_PROBE_ENABLED")  # 探针开关：默认关；开了但没有校准只做接线自检
     if env_probe is not None:
         cfg["ee_probe_enabled"] = as_bool(env_probe)
     env_calibration = os.environ.get("PINEACAM_EE_PROBE_CALIBRATION")

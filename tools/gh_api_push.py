@@ -4,7 +4,11 @@
 做法：按 git 的数据模型，用 API 依次创建 blob -> tree -> commit，再把远端分支指向新提交。
 内容直接取自本地提交（git cat-file），与 git push 的结果一致。
 
-用法：python tools/gh_api_push.py [--branch main] [--remote origin]
+用法：python tools/gh_api_push.py [--branch main] [--remote origin] [--force]
+
+注意：这里推的是「本地整棵树」。远端如果有本地没有的改动（典型是在 GitHub 网页上直接改了文件），
+默认会停下而不是覆盖——整树压上去会把那些改动悄悄抹掉。先 fetch、把远端改动合进本地再推；
+确认要覆盖才加 --force。
 """
 import argparse
 import base64
@@ -41,6 +45,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--branch", default="main")
     ap.add_argument("--remote", default="origin")
+    ap.add_argument("--force", action="store_true",
+                    help="远端有本地没有的改动时照样覆盖（默认停下：别抹掉网页上做的编辑）")
     args = ap.parse_args()
 
     url = git("remote", "get-url", args.remote)
@@ -49,12 +55,19 @@ def main():
     remote_ref = f"heads/{args.branch}"
     try:
         remote_commit = gh("GET", f"repos/{repo}/git/ref/{remote_ref}")["object"]["sha"]
-        if gh("GET", f"repos/{repo}/git/commits/{remote_commit}")["tree"]["sha"] == local_tree:
+        remote_tree = gh("GET", f"repos/{repo}/git/commits/{remote_commit}")["tree"]["sha"]
+        if remote_tree == local_tree:
             print(f"远端 {args.branch} 已是最新（树 {local_tree[:7]}），无需上传")
             return 0
         parents = [remote_commit]
     except RuntimeError:
         parents = []                                   # 远端分支还不存在（空仓库）
+    if parents and not args.force and \
+            remote_tree not in git("log", "--format=%T", "HEAD").splitlines():
+        # 远端这棵树不在本地任何一次提交里：说明远端有本地没见过的内容，整树推上去就会把它抹掉
+        raise SystemExit(
+            f"远端 {args.branch}（提交 {remote_commit[:7]}）有本地历史里没有的改动，多半是有人在网页上改过。\n"
+            f"先 git fetch {args.remote} 看看差在哪，把改动合进本地再推；确认要覆盖就加 --force。")
 
     entries, uploaded = [], 0
     for line in git("ls-tree", "-r", "-z", "HEAD").split("\0"):
