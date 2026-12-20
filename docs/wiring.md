@@ -121,7 +121,26 @@ export PINEACAM_EE_RESET_PIN=A23
 - 光线均匀，别让手机/台灯反光挡住丝印；板子和镜头保持 20–30cm。
 - 拍完直接把 `data/records/<时间>/photo.jpg` 拷到 `testcases/<编号>/photo.jpg`，不要裁剪和修图。
 
-## 7. 接线自检
+## 7. MaixCAM2 排针与信号探针接线
+
+探针输入是 **B19（丝印 `NT`）**，串口输入仍是 A22（见第 1 节）。两者都在相机左侧，但不在同一排针上。
+
+左侧 2×6、2.54 mm 排针，丝印如下（来自松果官方《MaixCAM2 Pins v1.0》针位图）：
+
+```
+上排   [SDA A9] [SCL A8] [I2R B1] [I2T B0] [GND] [3V3]
+下排   [CS  B21][HD  B18][NT  B19][SCK B20][GND] [3V3]
+```
+
+- **探针输入 B19 = 丝印 `NT`**：目标板 TX 经 1k 接这里，和相机共地。
+- **HD（B18）** 是探针的回环/自检脚（loopback 时 B18 经 1k 接 B19）。做外部信号采集时
+  **HD 上不要留电阻或跳线**，否则会把 NT 拉到固定电平，采到的全是恒定高/低、没有边沿。
+- **A22（UART4_RX）不在 2.54 mm 排针上**，在板子底部 6 针 1.25 mm 小座，从左到右：
+  `GND、5V、A1、A0、A21、A22`。
+
+针位图原件在 `.tmp/wiki/`（`maixcam2_pins.jpg`、`left_header_zoom.png`、`bottom_6p_zoom.png`）。
+
+## 8. 接线自检
 
 接完先烧 `FAULT_ID=0`（正常固件），确认这三件事再开始采集：
 
