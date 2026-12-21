@@ -25,6 +25,13 @@ def test_existing_intents_do_not_move():
     assert router.classify("把今天的内容整理成笔记")[0] == "notes"
 
 
+def test_identify_does_not_steal_when_the_other_word_comes_first():
+    """排除词写在触发词前面也要拦住：排除词得对整句单独判一次。"""
+    assert router.classify("帮我看看这段代码里的这个元件是什么")[0] == "code"
+    assert router.classify("报错那一行指的这个器件是什么")[0] == "error"
+    assert router.classify("这个元件是什么")[0] == "identify"
+
+
 def test_identify_prompt_follows_the_finger_and_reads_the_silkscreen():
     client = FakeClient()
     result = pipeline.diagnose(client, None, "这是什么、接哪", b"\xff\xd8photo\xff\xd9")

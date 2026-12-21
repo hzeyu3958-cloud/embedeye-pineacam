@@ -74,6 +74,8 @@ class Ui:
                 else:
                     cur += ch
             lines.append(cur)
+        if len(self._wrap_cache) >= 256:     # 键是整段文字，每次新回答/新笔记都是新键，不封顶会一直涨
+            self._wrap_cache.clear()
         self._wrap_cache[key] = lines
         return lines
 

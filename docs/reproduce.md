@@ -276,9 +276,9 @@ python tools/eval.py score eval/run-<时间>/blind.csv eval/run-<时间>/blind.k
 
 | 检查项 | 命令 | 期望 |
 |---|---|---|
-| 电脑端流程 | `python -m pytest tests -q` | 全部通过（347 条） |
+| 电脑端流程 | `python -m pytest tests -q` | 全部通过（351 条） |
 | 固件能编过 | `python tools/fw_compile_check.py` | 12 个 FAULT_ID 全编过、零警告 |
-| 知识库 | `python tools/test_kb.py` | 检索命中列表与改动前一致 |
+| 知识库 | `python tools/test_kb.py` | 检索命中 14/16（两条未命中是既有的：标题用词与期望串对不上） |
 | 回放 | `python tools/replay.py samples/records/<目录>` | 「与 answer.json 完全一致」 |
 | 用例完整 | `python -m pytest tests/test_t4_cases.py -q` | 12 个用例齐全、问题里没有答案 |
 | 评测计划 | `python tools/eval.py run --dry-run` | 108 次调用，缺数据的用例被列出 |

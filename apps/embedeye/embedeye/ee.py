@@ -682,19 +682,25 @@ class EmbedEyeApp:
         return message
 
     def _save_record(self, result, jpeg, serial_text):
-        """把这次提问存到 data/records/<时间戳>/；写失败只打日志，不影响回答。"""
+        """把这次提问存到 data/records/<时间戳>/；写失败要在界面上说，不能悄悄丢证据。"""
         try:
             info = self._serial_info() or {}
             directory = records.new_dir(self.data_dir, tag="board")
-            records.save(directory, self.question, result,
-                         jpeg=getattr(result, "sent_jpeg", None) or jpeg,
-                         serial_text=getattr(result, "sent_serial", "") or serial_text,
-                         use_kb=result.intent != "checkup", baud=info.get("baud"),
-                         baud_switched=info.get("switched", False),
-                         serial_ok=info.get("ok", True),
-                         extra=self._checkup_extra(result))
+            reset = bool(getattr(result, "reset", False))
+            # 复查那一轮实际发出去的照片和串口可能为空（没拍到、没读到），不能拿复位前的充数：
+            # 记录里存一张模型没看过的图，回放的人会把它当成复查的证据。
+            saved = records.save(directory, self.question, result,
+                                 jpeg=getattr(result, "sent_jpeg", None) if reset else jpeg,
+                                 serial_text=(getattr(result, "sent_serial", "") if reset else serial_text),
+                                 use_kb=result.intent != "checkup", baud=info.get("baud"),
+                                 baud_switched=info.get("switched", False),
+                                 serial_ok=info.get("ok", True),
+                                 extra=self._checkup_extra(result))
+            if not saved:
+                self.flash("未保存：记录写盘失败，这次问答不能回放", RED, 6)
         except Exception as exc:
             log.warning("记录保存失败: %s", exc)
+            self.flash("未保存：记录写盘失败，这次问答不能回放", RED, 6)
 
     def _checkup_extra(self, result):
         """体检记录里把复位前后两次结果都写上：只留复位后的，F08 这种按键才触发的故障就没了。"""
@@ -863,6 +869,24 @@ class EmbedEyeApp:
         else:
             ui.paragraph(12, y, self.w - 24, "点「提问」说出问题，说完停顿一下自动结束；或点下面的快捷提问。", MUTED, 0.78)
 
+    def notice_active(self):
+        return bool(self.notice) and time.monotonic() < self.notice_until
+
+    def draw_notice_strip(self, y):
+        """结果页上的提示条，返回它占掉的高度。
+
+        预览页有专门的提示区，回答/笔记页没有：复位没成功、复查没拍到新照片、记录没存上
+        这些话都是提问过程中 flash 出来的，不画出来用户一个字都看不到。
+        """
+        if not self.notice_active():
+            return 0
+        ui = self.ui
+        ui.canvas.draw_rect(8, y, self.w - 16, 44, rgb((0, 0, 0)), thickness=-1)
+        ui.canvas.draw_rect(8, y, self.w - 16, 44, rgb(self.notice_color), thickness=2)
+        ui.paragraph(16, y + 4, self.w - 32, self.notice, self.notice_color, 0.68,
+                     line_gap=4, max_lines=2)
+        return 48
+
     def draw_bar(self, main_label, color=ACCENT, notes=False):
         ui = self.ui
         ui.canvas.draw_rect(0, self.h - ui.BAR_H, self.w, ui.BAR_H, rgb(BG), thickness=-1)
@@ -987,6 +1011,7 @@ class EmbedEyeApp:
 
         x, w = 14, self.w - 28
         top = HEADER_H + th + 8
+        top += self.draw_notice_strip(top)
         h = self.h - self.ui.BAR_H - 24 - top
         pages, lines, used = [], [], 0
         for text, color_, scale in self.result_items():
@@ -1086,6 +1111,7 @@ class EmbedEyeApp:
         self.draw_waveform(x, top, w, wave_h)
         ui.text(x + 2, top + wave_h + 3, self.wave_caption(), MUTED, 0.6)
         text_top = top + wave_h + 26
+        text_top += self.draw_notice_strip(text_top)
         self._draw_paged(self.result_items(), text_top,
                          self.h - ui.BAR_H - 24 - text_top)
         self.draw_bar(main_label, color, notes=True)
@@ -1158,6 +1184,7 @@ class EmbedEyeApp:
         self.draw_waveform(x, top, w, strip_h)
         ui.text(x + 2, top + strip_h + 2, self.wave_caption(), MUTED, 0.58)
         text_top = top + strip_h + 22
+        text_top += self.draw_notice_strip(text_top)
         self._draw_paged(self.logic_items(), text_top,
                          self.h - ui.BAR_H - 24 - text_top)
         self.draw_bar(main_label, color, notes=True)
@@ -1276,86 +1303,92 @@ class EmbedEyeApp:
         ui = self.ui
         self.to_preview()
         shown = None                                   # 回答页/笔记页上次绘制的内容指纹
-        beat, frames = time.monotonic(), 0             # 心跳：每 15s 报一次运行状态，排查“界面没反应”
+        beat = time.monotonic()                        # 心跳：每 15s 报一次运行状态，排查“界面没反应”
         while not app.need_exit():
-            if self.state == "preview":
-                ui.buttons = [self.btn_main, self.btn_notes, self.btn_exit] + self.chips
-                if self.btn_probe is not None:
-                    ui.buttons.extend([self.btn_probe, self.btn_logic])
-            elif self.state == "listen":
-                ui.buttons = [self.btn_main, self.btn_exit]
-            else:
-                ui.buttons = [self.btn_main, self.btn_exit, self.page_btn]
-                if self.state == "answer" and not self.busy:
-                    ui.buttons.insert(1, self.btn_notes)
-            bid = ui.poll()
-            if bid == "exit":
-                break
-            if bid == "main":
-                self.on_main()
-            elif bid == "probe":
-                self.on_probe("scope")
-            elif bid == "logic":
-                self.on_probe("logic")
-            elif bid == "notes":
-                self.on_notes()
-            elif bid == "page":
-                self.page += 1
-            elif bid and bid.startswith("chip:") and self.state == "preview" and not self.busy:
-                self.begin_question(CHIPS[int(bid[5:])][1])
-
-            if self.state == "preview":
-                self.read_frame()
-                self.watch_serial()                    # 主动发现：板子出问题时自己冒一行提示
-                if self.cam is None and not self.using_test_image():
-                    time.sleep(0.5)
-                    self.open_camera()                 # 摄像头掉线（读帧异常后）：自动重开
-                if self.auto_questions and time.monotonic() - self.preview_since >= self.auto_delay:
-                    q = self.auto_questions[self.auto_index % len(self.auto_questions)]
-                    self.auto_index += 1
-                    log.info("自动提问: %s", q)
-                    self.begin_question(q)
-                    continue
-                self.draw_preview()
-            elif self.state == "listen":
-                self.read_frame()
-                if self.listener is not None and self.listener.finished.is_set():
-                    self.on_listen_finished()
-                    continue
-                self.draw_preview(listening=True)
-            elif self.state == "think":
-                self.draw_result("取消", AMBER)
-            elif self.state == "answer":
-                if self.busy:
-                    self.draw_result("停止", AMBER)
+            try:
+                if self.state == "preview":
+                    ui.buttons = [self.btn_main, self.btn_notes, self.btn_exit] + self.chips
+                    if self.btn_probe is not None:
+                        ui.buttons.extend([self.btn_probe, self.btn_logic])
+                elif self.state == "listen":
+                    ui.buttons = [self.btn_main, self.btn_exit]
                 else:
-                    if self.auto_questions and not self.error:
-                        if self.auto_notes and not self.notes_done and self.auto_index >= len(self.auto_questions) \
-                                and time.monotonic() - self.done_at >= AUTO_RETURN_S:
-                            self.notes_done = True
-                            self.on_notes()
-                            continue
-                        if time.monotonic() - self.done_at >= AUTO_RETURN_S:
-                            self.to_preview()
-                            continue
-                    fingerprint = (self.page, self.error, id(self.answer),
-                                   len(self.session.turns), self.probe_kind)
+                    ui.buttons = [self.btn_main, self.btn_exit, self.page_btn]
+                    if self.state == "answer" and not self.busy:
+                        ui.buttons.insert(1, self.btn_notes)
+                bid = ui.poll()
+                if bid == "exit":
+                    break
+                if bid == "main":
+                    self.on_main()
+                elif bid == "probe":
+                    self.on_probe("scope")
+                elif bid == "logic":
+                    self.on_probe("logic")
+                elif bid == "notes":
+                    self.on_notes()
+                elif bid == "page":
+                    self.page += 1
+                elif bid and bid.startswith("chip:") and self.state == "preview" and not self.busy:
+                    self.begin_question(CHIPS[int(bid[5:])][1])
+
+                if self.state == "preview":
+                    self.read_frame()
+                    self.watch_serial()                    # 主动发现：板子出问题时自己冒一行提示
+                    if self.cam is None and not self.using_test_image():
+                        time.sleep(0.5)
+                        self.open_camera()                 # 摄像头掉线（读帧异常后）：自动重开
+                    if self.auto_questions and time.monotonic() - self.preview_since >= self.auto_delay:
+                        q = self.auto_questions[self.auto_index % len(self.auto_questions)]
+                        self.auto_index += 1
+                        log.info("自动提问: %s", q)
+                        self.begin_question(q)
+                        continue
+                    self.draw_preview()
+                elif self.state == "listen":
+                    self.read_frame()
+                    if self.listener is not None and self.listener.finished.is_set():
+                        self.on_listen_finished()
+                        continue
+                    self.draw_preview(listening=True)
+                elif self.state == "think":
+                    self.draw_result("取消", AMBER)
+                elif self.state == "answer":
+                    if self.busy:
+                        self.draw_result("停止", AMBER)
+                    else:
+                        if self.auto_questions and not self.error:
+                            if self.auto_notes and not self.notes_done and self.auto_index >= len(self.auto_questions) \
+                                    and time.monotonic() - self.done_at >= AUTO_RETURN_S:
+                                self.notes_done = True
+                                self.on_notes()
+                                continue
+                            if time.monotonic() - self.done_at >= AUTO_RETURN_S:
+                                self.to_preview()
+                                continue
+                        # notice_active 进指纹：提示条过期时得重画一次把它撤掉
+                        fingerprint = (self.page, self.error, id(self.answer),
+                                       len(self.session.turns), self.probe_kind,
+                                       self.notice_active())
+                        if fingerprint != shown:
+                            shown = fingerprint
+                            if self.probe_summary is not None:
+                                ok = self.probe_summary.get("status") == "ok"
+                                color = ACCENT if ok else AMBER
+                                if self.probe_kind == "logic":
+                                    self.draw_logic_card("再问", color)
+                                else:
+                                    self.draw_probe_card("再问", color)
+                            else:
+                                self.draw_result("再问", RED if self.error else ACCENT, notes=True)
+                elif self.state == "notes":
+                    fingerprint = (self.page, self.note_path, self.notice_active())
                     if fingerprint != shown:
                         shown = fingerprint
-                        if self.probe_summary is not None:
-                            ok = self.probe_summary.get("status") == "ok"
-                            color = ACCENT if ok else AMBER
-                            if self.probe_kind == "logic":
-                                self.draw_logic_card("再问", color)
-                            else:
-                                self.draw_probe_card("再问", color)
-                        else:
-                            self.draw_result("再问", RED if self.error else ACCENT, notes=True)
-            elif self.state == "notes":
-                fingerprint = (self.page, self.note_path)
-                if fingerprint != shown:
-                    shown = fingerprint
-                    self.draw_result("返回", ACCENT)
+                        self.draw_result("返回", ACCENT)
+            except Exception:
+                # 一帧出错不能让应用退出：板子上一次偶发异常就是整个应用重启
+                log.exception("主循环这一帧出错，状态=%s", self.state)
             if time.monotonic() - beat >= 15:
                 log.info("心跳：状态=%s 摄像头=%s 15秒出帧=%d ASR就绪=%s busy=%s", self.state,
                          self.cam is not None, self.frames, self.asr.ready, self.busy)

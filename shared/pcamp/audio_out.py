@@ -57,6 +57,7 @@ class WavStreamParser:
             return out
         pos = 12
         rate = None
+        untrusted = False
         while len(buf) >= pos + 8:
             cid, size = buf[pos:pos + 4], int.from_bytes(buf[pos + 4:pos + 8], "little")
             if cid == b"fmt " and len(buf) >= pos + 8 + 16:
@@ -66,7 +67,19 @@ class WavStreamParser:
                 self.rate = rate or self.fallback_rate
                 out, self._buf = buf[pos + 8:], b""
                 return out
+            if size > self.HEADER_LIMIT:
+                # 长度字段不可信（模块说明里说了可能是 0xffffffff）：按它跳会把后面的 data 整个跳过去
+                untrusted = True
+                break
             pos += 8 + size + (size & 1)
+        if untrusted:
+            # 改按 data 标记定位；再退到“当裸 PCM”会把整段 RIFF 头当音频放出来，是一阵噪音
+            idx = buf.find(b"data", 12)
+            if idx != -1 and len(buf) >= idx + 8:
+                self._done = True
+                self.rate = rate or self.fallback_rate
+                out, self._buf = buf[idx + 8:], b""
+                return out
         if len(buf) > self.HEADER_LIMIT:      # 畸形头：放弃解析，按裸 PCM 处理
             self._done = True
             self.rate = self.fallback_rate

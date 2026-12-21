@@ -162,7 +162,7 @@ p = "/root/pineacam/config.json"
 if os.path.isfile(p):
     c = json.load(open(p))
     k = c.get("api_key", "")
-    print("配置: Key", ("已配置(" + k[:3] + "…)") if k else "未配置", "| 代理", c.get("proxy") or "无")
+    print("配置: Key", "已配置" if k else "未配置", "| 代理", c.get("proxy") or "无")
 else:
     print("配置: 还没有 /root/pineacam/config.json")
 PY
@@ -180,7 +180,8 @@ def main():
     ap.add_argument("--board", default=os.environ.get("PINEACAM_BOARD", "10.113.34.1"))
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("deploy")
-    p.add_argument("app", nargs="*", help="只部署指定应用，默认全部")
+    # choices 把 app_id 限死在已有的目录名里：它要拼进 SSH 命令和本地路径，不设限就等于留了个注入入口
+    p.add_argument("app", nargs="*", choices=APP_IDS, help="只部署指定应用，默认全部")
     p.set_defaults(fn=cmd_deploy)
     p = sub.add_parser("run")
     p.add_argument("--app", default=APP_IDS[0], choices=APP_IDS)

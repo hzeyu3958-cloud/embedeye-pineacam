@@ -37,7 +37,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
     try:
-        os.makedirs("/maixapp/apps/embedeye/data", exist_ok=True)
+        os.makedirs(os.environ.get("PINEACAM_EE_DATA", "/maixapp/apps/embedeye/data"), exist_ok=True)
     except OSError:
         pass
     EmbedEyeApp().run()

@@ -60,26 +60,19 @@ class KnowledgeBase:
         if not q or not self.sections:
             return []
         qg = _bigrams(re.sub(r"\s+", "", q))
-        scored = []
-        for sec, tags in self._tags:
-            score = sum(6 for t in tags if t in q)
-            if score:
-                scored.append((score, sec))
-        if qg:
-            overlapable = [(sec, grams) for sec, grams in self._index]
-            for sec, grams in overlapable:
-                if not grams:
-                    continue
-                s = len(qg & grams)
-                if s:
-                    scored.append((s, sec))
         best = {}
-        for score, sec in scored:
-            best[sec.title] = max(best.get(sec.title, 0), score)
+        for i, (_, tags) in enumerate(self._tags):
+            score = sum(6 for t in tags if t in q)
+            grams = self._index[i][1]
+            if qg and grams:
+                # 用 Jaccard 而不是交集个数：长条目的二元组多，纯数个数永远赢过短而准的条目
+                score += 6 * len(qg & grams) / len(qg | grams)
+            if score:
+                best[i] = score          # 按下标记分：同名条目（不同文件里重名）会互相顶掉
         ranked = sorted(best.items(), key=lambda kv: -kv[1])[:limit]
         out = []
-        for title, _ in ranked:
-            sec = next(s for s in self.sections if s.title == title)
+        for i, _ in ranked:
+            sec = self.sections[i]
             body = sec.body if len(sec.body) <= budget else sec.body[:budget].rstrip() + "…"
             out.append(f"【知识库·{sec.title}】\n{body}")
         return out
