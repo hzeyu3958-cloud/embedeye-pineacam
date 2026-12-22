@@ -66,6 +66,30 @@ def test_snapshot_is_truncated():
     probe.stop()
 
 
+def test_full_snapshot_keeps_the_start_of_the_last_boot():
+    """板子跑久了启动日志会被挤出缓冲：体检要的那一段得另存着。"""
+    payload = CLEAN + b"[dbg] led=1 key=1\r\n" * 400
+    probe, _ = make_probe({115200: FakePort(payload)}, keep_chars=300)
+    probe.start()
+    assert wait_until(lambda: probe.info()["bytes"] >= len(payload), 5.0)
+    assert "[boot]" not in probe.snapshot()
+    full = probe.full_snapshot()
+    assert "[boot]" in full
+    assert "HAL_Init ok" in full
+    probe.stop()
+
+
+def test_info_reports_how_long_the_port_has_been_silent():
+    """收到过一次数据之后 ok 一直是 True，所以还得报出“多久没有新数据”。"""
+    probe, _ = make_probe({115200: FakePort(CLEAN)})
+    probe.start()
+    assert wait_until(lambda: probe.info()["bytes"] >= len(CLEAN), 2.0)
+    assert probe.info()["idle_s"] < 1.0
+    time.sleep(0.4)
+    assert probe.info()["idle_s"] >= 0.3
+    probe.stop()
+
+
 def test_baud_switch_when_garbage():
     probe, opened = make_probe({115200: FakePort(GARBAGE), 9600: FakePort(CLEAN)})
     probe.start()

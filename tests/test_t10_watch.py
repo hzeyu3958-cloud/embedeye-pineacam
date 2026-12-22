@@ -112,6 +112,9 @@ class FakeSerial:
     def snapshot(self):
         return self.text
 
+    def full_snapshot(self):
+        return self.text
+
     def info(self):
         return {"ok": True, "baud": 115200, "switched": False, "error": ""}
 
@@ -139,6 +142,22 @@ def test_board_that_was_just_reset_is_quiet(app):
     app.serial = FakeSerial(HARDFAULT + "\n" + BOOT_OK)
     app.watch_at = 0.0
 
+    assert app.watch_serial() == ""
+
+
+def test_no_new_data_does_not_repeat_an_old_fault(app):
+    """拔掉串口线之后缓冲里还是旧日志：没有新数据就不该再念一遍。"""
+    class StaleSerial(FakeSerial):
+        def info(self):
+            return {"ok": True, "baud": 115200, "switched": False, "error": "", "bytes": 100}
+
+    app.cfg["ee_serial"] = True
+    app.serial = StaleSerial(HARDFAULT)
+    app.watcher = watch.Watcher(cooldown=0)     # 冷却关掉：只剩“没有新数据”这一条能拦住
+    app.watch_at = 0.0
+
+    assert app.watch_serial() != ""
+    app.watch_at = 0.0
     assert app.watch_serial() == ""
 
 

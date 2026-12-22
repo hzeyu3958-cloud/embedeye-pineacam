@@ -27,6 +27,8 @@ REDECODE_BYTES = 256           # 攒够这么多新字节才重新判一次波�
 RESELECT_GAP_S = 3.0           # 两次重新判定之间至少隔这么久，别来回折腾串口
 KEEP_LINES = 200
 KEEP_CHARS = 4096
+BOOT_MARK = "[boot]"
+BOOT_HEAD_CHARS = 2000         # 最近一次 [boot] 起另存开头这么多字符：缓冲滚掉后体检还要看初始化
 
 
 def text_quality(data):
@@ -59,6 +61,8 @@ class SerialProbe:
         self._lock = threading.Lock()
         self._buf = bytearray()
         self._recent = bytearray()          # 上次判定之后新收到的字节
+        self._head = bytearray()            # 最近一次 [boot] 起的开头一段
+        self._last_at = 0.0                 # 最后收到数据的时间（monotonic）
         self._last_reselect = 0.0
         self._port = None
         self._stop = threading.Event()
@@ -81,8 +85,10 @@ class SerialProbe:
         self._close(port)
 
     def info(self):
+        idle = time.monotonic() - self._last_at if self._last_at else None
         returning = {"ok": bool(self.ok), "baud": self.baud, "switched": bool(self.switched),
-                     "device": self.device, "error": self.error, "bytes": self._bytes}
+                     "device": self.device, "error": self.error, "bytes": self._bytes,
+                     "idle_s": idle}
         return returning
 
     # ------------------------------------------------------------ 读取
@@ -93,6 +99,28 @@ class SerialProbe:
         text = data.decode("utf-8", "replace").replace("\x00", "")
         return "\n".join(text.splitlines()[-self.keep_lines:])[-self.keep_chars:]
 
+    def full_snapshot(self):
+        """体检用：完整缓冲，缓冲里已经没有 [boot] 时把另存的开头一段补在前面。
+
+        板子跑久了启动日志会被挤出缓冲，体检却要看那一段（oled init 就在里面）。
+        """
+        with self._lock:
+            data = bytes(self._buf)
+            head = bytes(self._head)
+        text = data.decode("utf-8", "replace").replace("\x00", "")
+        if head and BOOT_MARK.encode() not in data:
+            head_text = head.decode("utf-8", "replace").replace("\x00", "")
+            text = head_text + "\n" + text if text else head_text
+        return text
+
+    def _track_head(self, data):
+        """另存最近一次 [boot] 起的开头一段；新的 [boot] 一出现就从头再来。"""
+        raw = bytes(self._head) + bytes(data)
+        cut = raw.rfind(BOOT_MARK.encode())
+        if cut >= 0:
+            raw = raw[cut:]
+        self._head = bytearray(raw[:BOOT_HEAD_CHARS])
+
     def _feed(self, data):
         with self._lock:
             self._buf += data
@@ -102,6 +130,8 @@ class SerialProbe:
                 del self._buf[:-limit]
             if len(self._recent) > self.redecode_bytes * 4:
                 del self._recent[:-self.redecode_bytes * 2]
+            self._track_head(data)
+            self._last_at = time.monotonic()
         self._bytes += len(data)
         self.ok = True
 
@@ -211,6 +241,7 @@ class SerialProbe:
                 with self._lock:                   # 旧速率的字节是乱码，留着只会污染快照
                     self._buf.clear()
                     self._recent = bytearray()
+                    self._head = bytearray()
                 self._port, self.baud = port, rate
                 self.switched = rate != self._configured_baud
                 self.error = ""

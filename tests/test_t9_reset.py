@@ -146,6 +146,9 @@ class FakeSerial:
     def snapshot(self):
         return self.text
 
+    def full_snapshot(self):
+        return self.text
+
     def info(self):
         return {"ok": True, "baud": 115200, "switched": False, "error": ""}
 

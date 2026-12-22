@@ -25,6 +25,11 @@ def test_existing_intents_do_not_move():
     assert router.classify("把今天的内容整理成笔记")[0] == "notes"
 
 
+def test_tidying_up_wiring_is_not_a_note():
+    """单说“整理”不是笔记：这句问的是接线，而笔记这一路不发照片。"""
+    assert router.classify("帮我整理一下这几根线怎么接")[0] == "wiring"
+
+
 def test_identify_does_not_steal_when_the_other_word_comes_first():
     """排除词写在触发词前面也要拦住：排除词得对整句单独判一次。"""
     assert router.classify("帮我看看这段代码里的这个元件是什么")[0] == "code"

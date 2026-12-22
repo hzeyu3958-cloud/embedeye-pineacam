@@ -14,6 +14,7 @@ from . import probe as probe_mod
 from . import router
 
 SERIAL_LIMIT = 1500            # 串口段最多保留末尾这么多字符：关键信息通常在最后几行
+SERIAL_STALE_S = 3.0           # 这么久没有新数据，缓冲里的内容就不能当“现在”的状态
 GARBLED_RATIO = 0.1            # 替换符超过这个比例就当波特率不对
 FAULT_WORDS = ("HardFault", "Error_Handler", "task overflow", "assert", "CFSR", "HFSR")
 CHECKUP_STAGES = ("查串口…", "查启动日志…", "看指示灯…", "看屏幕…")
@@ -158,19 +159,34 @@ def _screen_item(text):
     return ("屏幕", "异常", "oled ret=%s，屏幕没有正常刷新" % value)
 
 
+def _idle_seconds(info):
+    """距离最后一次收到串口数据过了几秒；探针没报这一项时返回 None。"""
+    value = info.get("idle_s") if isinstance(info, dict) else None
+    return float(value) if isinstance(value, (int, float)) else None
+
+
 def checkup(serial_text, serial_info=None, on_stage=None):
     """依次查串口、启动日志、指示灯、屏幕，返回本地证据。
 
+    serial_text 要给完整缓冲：截断只发生在发给模型的那一段（见 diagnose）。
     serial_info 为 None 表示相机端没开串口采集；为 dict 表示开了（即使没读到东西）。
     灯和屏幕的“亮不亮”只能看图，所以状态是“待看图确认”，不替照片下结论。
     """
     text = serial_text or ""
     lines = since_last_boot(text)
     tail = "\n".join(lines)
+    idle = _idle_seconds(serial_info)
     _stage(on_stage, CHECKUP_STAGES[0])
     serial = _serial_item(tail, serial_info)
     _stage(on_stage, CHECKUP_STAGES[1])
     boot = _boot_item(tail, [line.strip() for line in lines if line.strip()])
+    if idle is not None and idle > SERIAL_STALE_S:
+        # 缓冲停在几秒前：里面是旧内容，不能拿它说“现在正常”
+        note = "已经 %d 秒没有新数据：缓冲里的内容是这之前的，板子现在的状态看不到" % idle
+        if serial[1] == "正常":
+            serial = (serial[0], "不确定", note)
+        if boot[1] == "正常":
+            boot = (boot[0], "不确定", note)
     _stage(on_stage, CHECKUP_STAGES[2])
     led = _led_item(tail)
     _stage(on_stage, CHECKUP_STAGES[3])
@@ -214,7 +230,7 @@ def diagnose(client, kb, question, jpeg=None, serial_text="", use_kb=True, histo
     probe_text = probe_mod.brief(probe) if probe else ""
     report = None
     if intent == "checkup":
-        report = checkup(serial, serial_info, on_stage=on_stage)
+        report = checkup(serial_text, serial_info, on_stage=on_stage)
         messages = ans.checkup_messages(question, report.text, has_image=use_image,
                                         before_text=before_text,
                                         still_bad=has_problem(report))

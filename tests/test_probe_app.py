@@ -271,6 +271,9 @@ def test_probe_does_not_change_receiver_or_reset(probe_app):
         def snapshot(self):
             return ""
 
+        def full_snapshot(self):
+            return ""
+
     class FakeReset:
         available = True
 

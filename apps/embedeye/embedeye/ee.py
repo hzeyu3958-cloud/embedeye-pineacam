@@ -74,6 +74,7 @@ class EmbedEyeApp:
         self.probe = self._start_probe()     # 单路信号探针（测发送速率）；默认关闭时为 None
         self.watcher = watch.Watcher()       # 主动发现：预览页盯着串口自己报警
         self.watch_at = 0.0
+        self.watch_bytes = -1                # 上次主动发现时串口一共收到多少字节
         self.last_result = None       # 最近一次诊断的完整结果（记录用）
         # 探针这次的结果：开始下次请求/取消/失败都要清空，界面上绝不能留旧值
         self.probe_capture = None
@@ -343,7 +344,7 @@ class EmbedEyeApp:
             if not self.alive(job):
                 return
             self.status = "分析中…"
-            serial_text = self.serial_snapshot()
+            serial_text = self.serial_full()
             result = pipeline.diagnose(self.client, self.kb, self.question, jpeg,
                                        serial_text=serial_text,
                                        serial_info=self._serial_info(),
@@ -543,7 +544,7 @@ class EmbedEyeApp:
         self._set_status(job, "重新体检…")
         log.info("体检异常 → 已复位，等 %.1f 秒后重新体检", delay)
         again = pipeline.diagnose(self.client, self.kb, self.question, photo,
-                                  serial_text=self.serial_snapshot(),
+                                  serial_text=self.serial_full(),
                                   serial_info=self._serial_info(),
                                   on_stage=lambda stage: self._set_status(job, stage),
                                   history=self.session.context(),
@@ -552,7 +553,7 @@ class EmbedEyeApp:
         again.reset = True
         again.previous = result                        # 第一次的异常留在页面上，不被覆盖
         again.sent_jpeg = photo                        # 记录里存复查真正发出去的那张
-        again.sent_serial = self.serial_snapshot()
+        again.sent_serial = self.serial_full()
         self._mark_temporary(again, result)            # 复位后看着正常，也不能把刚出的事说没了
         return again
 
@@ -627,12 +628,23 @@ class EmbedEyeApp:
             return None
 
     def serial_snapshot(self):
-        """提问时的串口快照；没接串口或串口打不开时返回空串，不影响提问。"""
+        """串口末尾一段；没接串口或串口打不开时返回空串，不影响提问。"""
         probe = self.serial
         if probe is None:
             return ""
         try:
             return probe.snapshot()
+        except Exception as exc:
+            log.warning("读串口快照失败: %s", exc)
+            return ""
+
+    def serial_full(self):
+        """完整缓冲：体检要看启动日志，发给模型的那一段由 pipeline 截断。"""
+        probe = self.serial
+        if probe is None:
+            return ""
+        try:
+            return probe.full_snapshot()
         except Exception as exc:
             log.warning("读串口快照失败: %s", exc)
             return ""
@@ -671,7 +683,12 @@ class EmbedEyeApp:
             return ""
         self.watch_at = now
         try:
-            message = self.watcher.check(probe.snapshot())
+            seen = (probe.info() or {}).get("bytes")
+            if seen is not None:
+                if seen == self.watch_bytes:      # 没有新数据：缓冲里的旧线索不能再念一遍
+                    return ""
+                self.watch_bytes = seen
+            message = self.watcher.check(probe.full_snapshot())
         except Exception as exc:
             log.warning("主动发现读串口失败: %s", exc)
             return ""

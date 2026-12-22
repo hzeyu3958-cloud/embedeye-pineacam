@@ -11,3 +11,5 @@ pineacam-docs/
 .tmp/
 bench/
 .pio/
+csdn/
+*.miora

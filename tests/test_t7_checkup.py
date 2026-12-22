@@ -48,6 +48,9 @@ class FakeSerial:
     def snapshot(self):
         return self.text
 
+    def full_snapshot(self):
+        return self.text
+
     def info(self):
         return dict(self._info)
 
@@ -72,6 +75,13 @@ def test_board_questions_about_wiring_stay_wiring():
     # 评测用例 N01 的问法，体检不能把它抢走，否则 A/B/C 三组对比就不是同一份数据了
     assert router.classify("帮我看一下这块板子和接线有没有问题，我第一次做这个实验。")[0] == "wiring"
     assert router.classify("这块板子接好之后不工作，帮我看看接线有没有问题？")[0] == "wiring"
+
+
+def test_checkup_never_takes_a_wiring_question():
+    """体检提示词只让模型看灯和屏幕，接线根本不查，还可能触发复位。"""
+    for question in ("检查一下这块板子接线有没有问题", "查一下这块板子的电路", "测一下这块板引脚",
+                     "检查一下这块板怎么接"):
+        assert router.classify(question)[0] == "wiring", question
 
 
 # ---------------------------------------------------------------- 本地判定
@@ -131,6 +141,41 @@ def test_garbled_serial_is_a_fault():
 def test_led_log_is_reported_as_evidence():
     items = _items(BOOT_OK)
     assert "led" in items["指示灯"][1]
+
+
+# ---------------------------------------------------------------- 缓冲滚掉之后
+def test_checkup_reads_the_whole_buffer_not_just_the_tail():
+    """固件每秒打 50 个字符：35 秒后启动日志就滚出 1500 字符的截断了。"""
+    text = BOOT_OK + "\n[dbg] led=1 key=1\n" * 200
+    assert len(pipeline.serial_excerpt(text)) == pipeline.SERIAL_LIMIT
+    items = _items(text, {"baud": 115200})
+    assert items["启动日志"][0] == "正常"
+    assert "72" in items["启动日志"][1]
+
+
+def test_oled_error_at_the_start_survives_a_long_run():
+    """oled init 在启动头几行：滚出去之后体检不能改口说“没有 oled 日志”。"""
+    text = ("[boot] STM32F103C8T6 HAL, SYSCLK=72000000Hz, UART=115200\n"
+            "[dbg] oled init ret=1\n" + "[dbg] led=1 key=1\n" * 300)
+    items = _items(text, {"baud": 115200})
+    assert items["屏幕"][0] == "异常"
+    assert "ret=1" in items["屏幕"][1]
+
+
+# ---------------------------------------------------------------- 停发之后
+def test_a_port_that_stopped_sending_is_not_called_normal():
+    """拔掉串口线后缓冲里还是旧日志：不能拿它说“现在正常”。"""
+    items = _items(BOOT_OK, {"baud": 115200, "idle_s": 5.0})
+    assert items["串口"][0] != "正常"
+    assert "5 秒没有新数据" in items["串口"][1]
+    assert items["启动日志"][0] != "正常"
+
+
+def test_an_old_fault_is_still_reported_when_the_port_goes_silent():
+    """停发不掩盖真故障：板子停在 HardFault 之后本来就不再有输出。"""
+    items = _items(HARDFAULT, {"baud": 115200, "idle_s": 5.0})
+    assert items["启动日志"][0] == "异常"
+    assert "HardFault" in items["启动日志"][1]
 
 
 # ---------------------------------------------------------------- 复位之后的旧日志

@@ -136,6 +136,9 @@ def test_app_uses_pipeline(app, tmp_path, serial):
         def snapshot(self):
             return serial
 
+        def full_snapshot(self):
+            return serial
+
     app.auto_image = str(write_jpeg(tmp_path / "q.jpg"))
     app.client = FakeClient()
     app.serial = Probe()
