@@ -10,3 +10,4 @@ pineacam-docs/
 .pr*/
 .tmp/
 bench/
+.pio/
